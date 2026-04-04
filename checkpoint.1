@@ -43,7 +43,7 @@ Use \fIDIR\fR as the backup directory instead of the default location.
 Append \fISUFFIX\fR to the checkpoint name. Must contain only alphanumeric
 characters, dots, underscores, and hyphens.
 .TP
-\fB\-n\fR, \fB\-\-no\-hardlink\fR
+\fB\-\-no\-hardlink\fR
 Disable hardlinking to previous backups. Each file will be copied independently.
 .TP
 \fB\-\-hardlink\fR
@@ -107,7 +107,7 @@ The \fIID\fR is the checkpoint directory name (e.g., 20250430_091429).
 \fB\-t\fR, \fB\-\-to\fR \fIDIR\fR
 Target directory for restoration. Defaults to the original source directory.
 .TP
-\fB\-\-dry\-run\fR
+\fB\-n\fR, \fB\-\-dry\-run\fR
 Preview changes without actually restoring files.
 .TP
 \fB\-\-diff\fR

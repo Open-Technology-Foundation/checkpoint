@@ -130,8 +130,8 @@ count_backups() {
   # Run checkpoint with non-existent source directory
   run "$CHECKPOINT" "$TEST_TEMP_DIR/nonexistent"
   
-  # Check that command fails with expected error code
-  [ "$status" -eq 1 ]
+  # Check that command fails with ERR_NOENT (BCS0602)
+  [ "$status" -eq 3 ]
   
   # Check output contains error message (with new format)
   [[ "$output" =~ "✗ No such directory" ]]

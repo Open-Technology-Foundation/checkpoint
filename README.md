@@ -208,7 +208,7 @@ The locking mechanism:
 |--------|-------------|
 | `-d, --backup-dir DIR` | Custom backup location (default: context-dependent) |
 | `-s, --suffix SUF` | Add descriptive suffix to checkpoint name |
-| `-n, --no-hardlink` | Do not hardlink to previous backup |
+| `--no-hardlink` | Do not hardlink to previous backup |
 | `--hardlink` | Hardlink to previous backup (default if available) |
 | `-q, --quiet` | Minimal output (just backup path) |
 | `-v, --verbose` | Detailed output with progress (default) |
@@ -236,7 +236,7 @@ The locking mechanism:
 | `-r, --restore` | Restore from checkpoint |
 | `-f, --from ID` | Source checkpoint (defaults to most recent) |
 | `-t, --to DIR` | Target restore directory (defaults to original) |
-| `--dry-run` | Preview changes without making them |
+| `-n, --dry-run` | Preview changes without making them |
 | `--diff` | Show differences between current files and checkpoint |
 | `--compare-with ID` | Compare two checkpoints |
 | `--detailed` | Show file content differences in comparison |
