@@ -1,7 +1,7 @@
 .\" checkpoint.1 - manpage for checkpoint utility
-.\" Generated for checkpoint v1.7.0
+.\" Generated for checkpoint v1.7.5
 .\"
-.TH CHECKPOINT 1 "February 2026" "checkpoint 1.7.0" "User Commands"
+.TH CHECKPOINT 1 "June 2026" "checkpoint 1.7.5" "User Commands"
 .SH NAME
 checkpoint \- create and restore timestamped directory snapshots
 .SH SYNOPSIS
@@ -18,9 +18,11 @@ checkpoint \- create and restore timestamped directory snapshots
 creates timestamped snapshots of directories with support for atomic operations,
 concurrency protection, selective restoration, and checkpoint comparison.
 .PP
-Backups are stored in a \fI.gudang\fR directory by default, with each checkpoint
-named using a timestamp format (YYYYMMDD_HHMMSS). Optional suffixes can be added
-for descriptive naming.
+Backups are stored under \fI/var/backups/FULL/SOURCE/PATH/\fR when run as root,
+or \fI~/.checkpoint/FULL/SOURCE/PATH/\fR otherwise, with each checkpoint named
+using a timestamp format (YYYYMMDD_HHMMSS). Optional suffixes can be added for
+descriptive naming. The location can be overridden with \fB\-d\fR or the
+\fBCHECKPOINT_BACKUP_DIR\fR environment variable.
 .PP
 Key features include:
 .IP \(bu 3
@@ -279,7 +281,7 @@ for incremental backups.
 .SS "Default Exclusions"
 The following patterns are automatically excluded from all backups:
 .IP \(bu 3
-\fI.gudang/\fR \- backup data directory
+\fI.gudang/\fR \- archive/warehouse directory
 .IP \(bu 3
 \fItemp/\fR, \fI.temp/\fR, \fItmp/\fR \- temporary directories
 .IP \(bu 3

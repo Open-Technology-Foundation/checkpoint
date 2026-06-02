@@ -8,8 +8,14 @@
 #        checkpoint --list [-d DIR]
 #        checkpoint --restore [--from ID] [--to DIR]
 #
-# Version: 1.7.4
+# Version: 1.7.5
 # License: GPL-3.0
+
+# Require Bash >= 5.2 before any version-gated feature (shift_verbose, ${var@Q},
+# mapfile). Must run before `set -e`/`shopt`, which would otherwise fail cryptically.
+(( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 2) )) \
+  || { >&2 echo "${0##*/}: requires Bash >= 5.2 (have ${BASH_VERSION:-unknown})"; exit 2; }
+
 set -euo pipefail
 shopt -s inherit_errexit shift_verbose extglob nullglob
 
@@ -18,7 +24,7 @@ declare -rx PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 declare -x LC_ALL=C
 
 # Core configuration
-declare -r VERSION=1.7.4
+declare -r VERSION=1.7.5
 #shellcheck disable=SC2155
 declare -r SCRIPT_PATH=$(realpath -- "$0")
 declare -r SCRIPT_NAME=${SCRIPT_PATH##*/}
@@ -98,7 +104,7 @@ _msg() {
   esac
   for msg in "$@"; do printf '%s %s\n' "$prefix" "$msg"; done
 }
-vecho() { ((VERBOSE)) || return 0; _msg "$@"; }
+vecho() { ((VERBOSE)) || return 0; >&2 _msg "$@"; }
 info() { ((VERBOSE)) || return 0; >&2 _msg "$@"; }
 success() { ((VERBOSE)) || return 0; >&2 _msg "$@"; }
 # Unconditional output
@@ -388,6 +394,7 @@ _validate_lock_path() {
 # Globals: LOCK_DIR, LOCK_TIMEOUT, FORCE_UNLOCK, VERBOSE
 acquire_lock() {
   local -- backup_dir=$1
+  local -- lock_pid_raw lock_ts_raw
   local -i lock_acquired=0
   local -i start_time
   start_time=$(date +%s)
@@ -425,9 +432,17 @@ acquire_lock() {
         # any arithmetic use. Assigning untrusted file contents to a declare -i
         # variable arithmetic-evaluates them, executing embedded command
         # substitutions (e.g. an array-subscript payload in the pid file).
-        local -- lock_pid_raw lock_ts_raw
         lock_pid_raw=$(<"$LOCK_DIR/pid") || lock_pid_raw=''
-        [[ $lock_pid_raw =~ ^[0-9]+$ ]] || lock_pid_raw=0
+
+        # A non-positive-integer PID means a corrupt/incomplete lock: reclaim it
+        # rather than probing. kill -0 0 targets our own process group and would
+        # make a dead lock look alive, blocking backups until the 24h age check.
+        if [[ ! $lock_pid_raw =~ ^[1-9][0-9]*$ ]]; then
+          info 'Detected lock with invalid PID, removing...'
+          _validate_lock_path "$LOCK_DIR"
+          rm -rf "$LOCK_DIR"
+          continue
+        fi
         lock_pid=$lock_pid_raw
 
         # Guard the timestamp read: a missing file makes $(<file) fail at the
@@ -572,7 +587,7 @@ check_disk_space() {
   # Get available space in KB (works cross-platform)
   available_space=$(df -k "$dir" | awk 'NR==2 {print $4}')
 
-  ((available_space < required_space)) && return 1
+  ((available_space >= required_space)) || return 1
   return 0
 }
 
@@ -1023,17 +1038,27 @@ restore_backup() {
     return 0
   fi
 
-  # Warning for overwriting existing files
-  local -a _entries=("$target_dir"/*)
-  if [[ -d $target_dir ]] && ((${#_entries[@]})) && ((!dry_run)); then
+  # Warning for overwriting existing files. Dotfile-aware: a target whose only
+  # contents are hidden files (.git, .env, ...) must still trigger the prompt,
+  # so a plain glob (no dotglob) cannot be used to test emptiness.
+  local -- _first_entry=''
+  if [[ -d $target_dir ]]; then
+    _first_entry=$(find "$target_dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) \
+      || _first_entry=''
+  fi
+  if [[ -n $_first_entry ]] && ((!dry_run)); then
     # The overwrite confirmation is a safety gate and must run regardless of
     # verbosity: -q suppresses chatter, it must not silently skip the prompt.
-    ((VERBOSE)) && warn "Target directory ${target_dir@Q} is not empty."
+    if ((VERBOSE)); then
+      warn "Target directory ${target_dir@Q} is not empty."
+    fi
 
     # Auto-confirm only when non-interactive or CHECKPOINT_AUTO_CONFIRM is set.
     if [[ ! -t 0 || -n ${CHECKPOINT_AUTO_CONFIRM:-} ]]; then
-      ((VERBOSE)) && info 'Auto-confirming: non-interactive mode' \
-                          'or CHECKPOINT_AUTO_CONFIRM is set'
+      if ((VERBOSE)); then
+        info 'Auto-confirming: non-interactive mode' \
+             'or CHECKPOINT_AUTO_CONFIRM is set'
+      fi
     else
       # Interactive prompt with timeout
       local -- response=''
@@ -1432,6 +1457,12 @@ main() {
 
   # Handle restore mode
   if ((RESTORE_MODE)); then
+    # Serialize against concurrent backups/prunes; trap releases on exit.
+    if ((USE_LOCKING)); then
+      acquire_lock "$BACKUP_DIR" \
+        || die 16 "Failed to acquire lock for backup directory ${BACKUP_DIR@Q}"
+    fi
+
     # Set default target directory if not specified
     [[ -n $RESTORE_TARGET ]] || RESTORE_TARGET=$SOURCE_DIR
     RESTORE_TARGET=$(get_canonical_path "$RESTORE_TARGET")
@@ -1445,7 +1476,7 @@ main() {
   if ((LIST_MODE)); then
     if [[ -d $BACKUP_DIR ]]; then
       vecho "Checkpoints for ${SOURCE_DIR@Q} in ${BACKUP_DIR@Q}:"
-      vecho "----------------------------------------"
+      vecho '----------------------------------------'
 
       # Initially empty total size
       local -- total_size=0K
@@ -1458,7 +1489,7 @@ main() {
       total_entries=${#checkpoints[@]}
 
       # Find the longest name to determine column width
-      local -- cp_name checkpoint checkpoint_dir
+      local -- cp_name checkpoint
       local -i len
       for checkpoint in "${checkpoints[@]}"; do
         cp_name=${checkpoint##*/}
@@ -1500,7 +1531,7 @@ main() {
           total_size="${total_bytes}K"
         fi
 
-        vecho "----------------------------------------"
+        vecho '----------------------------------------'
         vecho "Total backups: $total_entries   Total size: $total_size"
       fi
     else
@@ -1511,6 +1542,11 @@ main() {
 
   # Handle prune-only mode - prune backups without creating a new one
   if ((PRUNE_ONLY)); then
+    # Serialize against concurrent backups/restores; trap releases on exit.
+    if ((USE_LOCKING)); then
+      acquire_lock "$BACKUP_DIR" \
+        || die 16 "Failed to acquire lock for backup directory ${BACKUP_DIR@Q}"
+    fi
     info 'Prune-only mode: pruning backups without creating a new one.'
     prune_backups "$BACKUP_DIR" "$KEEP_COUNT" "$AGE_DAYS"
     return 0

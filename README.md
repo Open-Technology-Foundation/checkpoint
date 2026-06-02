@@ -430,9 +430,15 @@ This project is licensed under the GPL-3.0 License - see the [LICENSE](LICENSE) 
 
 ## Version
 
-Current version: **1.7.4**
+Current version: **1.7.5**
 
 ### Recent Features
+
+#### v1.7.5 - Critical Review Medium-Severity Fixes
+- **Stale-lock recovery hardened**: A lock with an empty or non-positive PID is now reclaimed instead of being treated as alive (`kill -0 0` targets the caller's own process group and would otherwise block backups for up to 24h)
+- **Prune and restore now lock**: `--prune-only` and `--restore` acquire the backup-directory lock, so they no longer race a concurrent backup (which could delete a checkpoint mid-restore or mid-hardlink)
+- **Dotfile-only restore targets confirmed**: The overwrite confirmation now detects hidden-file-only targets (`.git`, `.env`, …) instead of treating them as empty and silently overwriting
+- **Manpage corrected**: Fixed the false `.gudang` default-storage claim in DESCRIPTION and synced the manpage version with the script
 
 #### v1.7.4 - Critical Review Security and Data-Safety Fixes
 - **Lock arithmetic injection fixed**: Lock PID/timestamp files are now read as strings and integer-validated before use, instead of being assigned to `declare -i` variables (which arithmetic-evaluate — and thus execute — embedded command substitutions)

@@ -1,0 +1,115 @@
+#!/usr/bin/env bats
+
+# test_medium_findings.bats - Regression tests for the Medium-severity findings
+# from the v1.7.3 critical review that were not already closed by the High fixes.
+#
+# Covered:
+#   M1. Empty/zero PID file defeats stale-lock recovery (kill -0 0 is "alive")
+#   M2. --prune-only and --restore run with no lock (race concurrent backups)
+#   M3. Restore overwrite-confirmation skipped for dotfile-only targets
+#   M4. Manpage version does not match the script version
+#   M5. Manpage DESCRIPTION wrongly claims .gudang is the default storage
+
+setup() {
+  TEST_DIR="$( cd "$( dirname "$BATS_TEST_FILENAME" )" >/dev/null 2>&1 && pwd )"
+  PROJECT_ROOT="$( cd "$TEST_DIR/.." >/dev/null 2>&1 && pwd )"
+  CHECKPOINT="$PROJECT_ROOT/checkpoint"
+  MANPAGE="$PROJECT_ROOT/checkpoint.1"
+
+  export TEST_TEMP_DIR
+  TEST_TEMP_DIR="$(mktemp -d)"
+  export TEST_SOURCE_DIR="$TEST_TEMP_DIR/source"
+  export TEST_BACKUP_DIR="$TEST_TEMP_DIR/backups"
+
+  mkdir -p "$TEST_SOURCE_DIR" "$TEST_BACKUP_DIR"
+  echo "test file 1 content" > "$TEST_SOURCE_DIR/file1.txt"
+  echo "test file 2 content" > "$TEST_SOURCE_DIR/file2.txt"
+
+  export TIMESTAMP_PATTERN='20[0-9][0-9][0-1][0-9][0-3][0-9]_[0-2][0-9][0-5][0-9][0-5][0-9]*'
+  unset CHECKPOINT_AUTO_CONFIRM
+}
+
+teardown() {
+  [[ -d $TEST_TEMP_DIR ]] && rm -rf "$TEST_TEMP_DIR"
+}
+
+count_backups() {
+  find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l
+}
+
+# M1 ----------------------------------------------------------------------
+@test "MED#1: lock with empty PID file is reclaimed, not treated as alive" {
+  mkdir -p "$TEST_BACKUP_DIR/.checkpoint.lock"
+  printf '' > "$TEST_BACKUP_DIR/.checkpoint.lock/pid"           # empty PID
+  date -u +%s > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"   # recent
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --lock-timeout 2 -q "$TEST_SOURCE_DIR"
+
+  [ "$status" -eq 0 ]
+  [ "$(count_backups)" -eq 1 ]
+}
+
+# M2 ----------------------------------------------------------------------
+@test "MED#2a: prune-only respects an existing lock" {
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+
+  mkdir -p "$TEST_BACKUP_DIR/.checkpoint.lock"
+  printf '%s\n' "$$" > "$TEST_BACKUP_DIR/.checkpoint.lock/pid"  # live PID (bats)
+  date -u +%s > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --prune-only --keep 1 --lock-timeout 1 -q
+
+  [ "$status" -ne 0 ]
+}
+
+@test "MED#2b: restore respects an existing lock" {
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id="${output##*/}"
+
+  local restore_dir="$TEST_TEMP_DIR/restore"
+  mkdir -p "$restore_dir"
+  mkdir -p "$TEST_BACKUP_DIR/.checkpoint.lock"
+  printf '%s\n' "$$" > "$TEST_BACKUP_DIR/.checkpoint.lock/pid"
+  date -u +%s > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore --from "$id" \
+    --to "$restore_dir" --lock-timeout 1 -q
+
+  [ "$status" -ne 0 ]
+}
+
+# M3 ----------------------------------------------------------------------
+@test "MED#3: restore confirmation fires for a dotfile-only target" {
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id="${output##*/}"
+
+  local restore_dir="$TEST_TEMP_DIR/restore"
+  mkdir -p "$restore_dir"
+  printf 'SECRET\n' > "$restore_dir/.env"   # only a hidden file present
+
+  # Non-interactive: confirmation is auto-confirmed, but it must be REACHED.
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore --from "$id" \
+    --to "$restore_dir" -v
+
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "is not empty" ]]
+}
+
+# M4 ----------------------------------------------------------------------
+@test "MED#4: manpage version matches the script version" {
+  local v
+  v=$(grep -oP '^declare -r VERSION=\K[0-9.]+' "$CHECKPOINT")
+  [ -n "$v" ]
+  grep -q "checkpoint $v" "$MANPAGE"
+}
+
+# M5 ----------------------------------------------------------------------
+@test "MED#5: manpage DESCRIPTION does not claim .gudang default storage" {
+  run grep -i 'stored in.*gudang' "$MANPAGE"
+  [ "$status" -ne 0 ]
+}
+
+#fin
