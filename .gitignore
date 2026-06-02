@@ -81,3 +81,4 @@ venv/
 # Development/Analysis files
 AUDIT-EVALUATE.md
 TEST_COVERAGE_ANALYSIS.md
+.archive/
