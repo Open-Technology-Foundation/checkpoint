@@ -21,6 +21,8 @@
 #
 # BCS0202 (RED): _detect_diff_tool returns its result via local -n namerefs
 #      instead of dynamic scoping (resolves the lone bcscheck core-tier finding).
+# BCS0703 (RED): _msg takes the icon as its first argument and owns its stderr
+#      redirect, replacing FUNCNAME introspection + per-caller >&2.
 #
 # B (diff/compare-as-viewers) and C (stale comment) are comment/doc-only and
 # are covered by the existing exit-0 diff/compare tests and the MED#4 version
@@ -233,6 +235,19 @@ count_backups() {
   [ -n "$dt_disp" ]
   [ "${#dt_opts[@]}" -gt 0 ]
   [ "$dt_tool" = "$dt_disp" ]
+}
+
+# BCS0703 -----------------------------------------------------------------
+@test "BCS0703: _msg renders the icon passed as its first argument" {
+  SCRIPT_NAME=checkpoint
+  eval "$(awk '/^_msg\(\) \{$/,/^}$/' "$CHECKPOINT")"
+
+  # New contract: arg 1 is the icon, the message follows on the SAME line.
+  # The old FUNCNAME-introspection version ignored arg 1 and printed each
+  # argument on its own line (icon resolved from the caller name instead).
+  local out
+  out=$(_msg '[I]' 'hello world' 2>&1)
+  [ "$out" = "checkpoint: [I] hello world" ]
 }
 
 #fin

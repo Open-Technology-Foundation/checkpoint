@@ -434,9 +434,12 @@ This project is licensed under the GPL-3.0 License - see the [LICENSE](LICENSE) 
 
 ## Version
 
-Current version: **1.7.7**
+Current version: **1.7.8**
 
 ### Recent Features
+
+#### v1.7.8 - Messaging Refactor (BCS0703)
+- **`_msg` redesigned**: the core messaging function now takes the icon as its first argument and owns its stderr redirect, replacing `FUNCNAME` introspection and per-caller `>&2`. Output is byte-identical; this clears the remaining bcscheck recommended-tier finding on the messaging layer
 
 #### v1.7.7 - BCS Refactor and Documentation Accuracy
 - **`_detect_diff_tool` hardened (BCS0202)**: the diff-tool detector returns its result through explicit `local -n` namerefs instead of dynamic scoping into caller locals, clearing the lone bcscheck core-tier finding

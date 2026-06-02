@@ -8,7 +8,7 @@
 #        checkpoint --list [-d DIR]
 #        checkpoint --restore [--from ID] [--to DIR]
 #
-# Version: 1.7.7
+# Version: 1.7.8
 # License: GPL-3.0
 
 # Require Bash >= 5.2 before any version-gated feature (shift_verbose, ${var@Q},
@@ -24,7 +24,7 @@ declare -rx PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 declare -x LC_ALL=C
 
 # Core configuration
-declare -r VERSION=1.7.7
+declare -r VERSION=1.7.8
 #shellcheck disable=SC2155
 declare -r SCRIPT_PATH=$(realpath -- "$0")
 declare -r SCRIPT_NAME=${SCRIPT_PATH##*/}
@@ -95,22 +95,17 @@ declare -- TEMP_BACKUP_DIR='' # Temporary directory for atomic backup operations
 
 # Messaging functions: _msg (core), vecho, info, success, warn, error, die
 _msg() {
-  local -- prefix="$SCRIPT_NAME:" msg
-  case ${FUNCNAME[1]} in
-    success) prefix+=" ${GREEN}✓${NC}" ;;
-    warn)    prefix+=" ${YELLOW}▲${NC}" ;;
-    info)    prefix+=" ${CYAN}◉${NC}" ;;
-    error)   prefix+=" ${RED}✗${NC}" ;;
-    *)       ;;
-  esac
-  for msg in "$@"; do printf '%s %s\n' "$prefix" "$msg"; done
+  local -- icon=${1:-} prefix="$SCRIPT_NAME:" msg
+  shift
+  [[ -z $icon ]] || prefix+=" $icon"
+  for msg in "$@"; do printf '%s %s\n' "$prefix" "$msg"; done >&2
 }
-vecho() { ((VERBOSE)) || return 0; >&2 _msg "$@"; }
-info() { ((VERBOSE)) || return 0; >&2 _msg "$@"; }
-success() { ((VERBOSE)) || return 0; >&2 _msg "$@"; }
+vecho()   { ((VERBOSE)) || return 0; _msg '' "$@"; }
+info()    { ((VERBOSE)) || return 0; _msg "${CYAN}◉${NC}" "$@"; }
+success() { ((VERBOSE)) || return 0; _msg "${GREEN}✓${NC}" "$@"; }
 # Unconditional output
-warn() { >&2 _msg "$@"; }
-error() { >&2 _msg "$@"; }
+warn()    { _msg "${YELLOW}▲${NC}" "$@"; }
+error()   { _msg "${RED}✗${NC}" "$@"; }
 die() { (($# < 2)) || error "${@:2}"; exit "${1:-0}"; }
 
 # Display help and usage information
