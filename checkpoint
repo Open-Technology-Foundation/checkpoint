@@ -82,7 +82,7 @@ declare -- COMPARE_SOURCE='' # Second checkpoint ID to compare with
 declare -i COMPARE_DETAILED=0 # Show detailed file content differences
 
 # Additional operational settings
-declare -i NO_SUDO=0        # Never attempt sudo privilege escalation
+declare -i NO_SUDO=0        # --no-sudo: hard-error on unwritable dir, no sudo advice
 
 # Lock management settings
 declare -i USE_LOCKING=1    # Lockfile for concurrency protection
@@ -93,7 +93,7 @@ declare -- LOCK_DIR=''      # Path to current lock directory
 # Atomic operation settings
 declare -- TEMP_BACKUP_DIR='' # Temporary directory for atomic backup operations
 
-# Messaging functions: _msg (core), info, warn, error, die
+# Messaging functions: _msg (core), vecho, info, success, warn, error, die
 _msg() {
   local -- prefix="$SCRIPT_NAME:" msg
   case ${FUNCNAME[1]} in
@@ -130,8 +130,11 @@ Automatic exclusions:
  - Files: *~ ~*
 
 Privilege handling:
- - Automatically detects if sudo is needed for backup directory
- - Use --no-sudo to prevent privilege escalation
+ - Detects whether the backup directory is writable by the current user
+ - checkpoint never runs sudo itself; if root is required it advises
+   re-running under sudo (or choosing a writable directory)
+ - Use --no-sudo to make an unwritable backup dir a hard error instead
+   of advising sudo
  - Non-root users can backup to user-writable directories
 
 To enable hardlinking (for space efficiency), install hardlink:
@@ -153,7 +156,7 @@ Options:
   -v, --verbose         Verbose output (default)
   -l, --list            List existing checkpoints
   -x, --exclude PATTERN Exclude files/dirs matching pattern
-      --no-sudo         Do not attempt sudo privilege escalation
+      --no-sudo         Hard-error on unwritable dirs instead of advising sudo
       --keep NUM        Keep only NUM most recent backups
       --age DAYS        Keep only backups newer than DAYS
   -p, --prune-only      Only prune backups, no new backup
@@ -248,8 +251,9 @@ Environment Variables:
 
 Notes:
   - Non-root users can backup to any writable directory
-  - The script automatically detects when sudo is needed
-  - Use --no-sudo to ensure no privilege escalation occurs
+  - The script detects when the backup directory is not writable
+  - checkpoint never escalates privileges; --no-sudo turns an unwritable
+    backup directory into a hard error instead of advising sudo
   - Backups preserve file permissions and timestamps
   - Hardlinking saves space by linking unchanged files
   - --diff and --compare-with are viewers: they always exit 0,
@@ -322,10 +326,10 @@ get_default_backup_dir() {
   return 0
 }
 
-# Note: Privilege escalation is handled in main() via check_dir_access.
-# Non-root users default to ~/.checkpoint/ which is always writable.
-# If a privileged backup directory is needed, the user should invoke
-# with sudo explicitly.
+# Note: main() tests backup-directory access via check_dir_access; checkpoint
+# does not escalate privileges itself. Non-root users default to ~/.checkpoint/
+# which is always writable. For a privileged backup directory, invoke with sudo
+# explicitly.
 
 # noarg: Verify command option has required argument
 # Validates that command-line options have proper arguments and prevents
@@ -665,8 +669,10 @@ _resolve_checkpoint() {
 # Compare checkpoints with each other or with current directory state
 
 # _detect_diff_tool: Find the best available diff tool
-# Sets caller's local variables: diff_tool, diff_opts, diff_name
-# Returns: 0 on success, 1 if no diff tool available
+# Sets the caller's local variables diff_tool, diff_opts, diff_name (relies on
+# the caller having declared them local — see compare_files/compare_checkpoints)
+# Returns: always 0; plain diff is the guaranteed fallback when delta/colordiff
+#          are unavailable or stdout is not a TTY
 _detect_diff_tool() {
   if command -v delta &>/dev/null && [[ -t 1 ]]; then
     diff_tool='delta'; diff_opts=(--features side-by-side); diff_name='delta'
@@ -1415,9 +1421,9 @@ main() {
   # Note: RESTORE_TARGET excluded — modified after canonicalization
   readonly -- SOURCE_DIR BACKUP_DIR SUFFIX RESTORE_SOURCE COMPARE_SOURCE
 
-  # Handle --no-sudo option by skipping privilege escalation
+  # --no-sudo: hard-error on an unwritable backup dir instead of advising sudo
   if ((NO_SUDO)); then
-    info 'Operating in no-sudo mode, will not attempt privilege escalation'
+    info 'Operating in no-sudo mode'
   fi
 
   # Check if we can access the backup directory

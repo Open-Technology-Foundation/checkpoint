@@ -11,7 +11,7 @@ Checkpoint bridges the gap between informal backup practices and enterprise-grad
 - **Development Safety**: Create quick recovery points before risky code changes
 - **Visual Change Tracking**: Compare differences between snapshots to understand evolution
 - **Flexible Recovery**: Restore entire directories or specific file patterns
-- **Cross-Platform**: Consistent behavior on Linux and macOS systems
+- **Linux-Native**: Targets Bash 5.2+ with GNU coreutils (Ubuntu/Debian and similar)
 - **Automation Ready**: Works reliably in CI/CD pipelines and scripts
 - **Non-Root Friendly**: Works seamlessly for regular users with smart directory defaults
 
@@ -23,10 +23,10 @@ Checkpoint bridges the gap between informal backup practices and enterprise-grad
 - **Concurrency Protection**: Lockfile mechanism prevents data corruption from parallel operations
 - **Powerful Comparison**: Visualizes differences between snapshots with color-coded output
 - **Flexible Restoration**: Supports complete or selective file recovery with preview mode
-- **Space Optimization**: Uses hardlinking between versions to minimize disk usage
+- **Space Optimization**: Automatic hardlinking between versions (when `hardlink` is installed) to minimize disk usage
 - **Backup Rotation**: Manages history by count or age for automatic cleanup
 - **Automation Support**: Non-interactive operation with timeout safeguards
-- **Smart Privilege Handling**: Only escalates privileges when necessary, works without sudo
+- **Smart Privilege Handling**: Detects whether the backup directory is writable and advises sudo when needed (never escalates on its own)
 
 ## Installation
 
@@ -221,10 +221,10 @@ The locking mechanism:
 
 | Option | Description |
 |--------|-------------|
-| `--keep N` | Keep only N most recent backups |
+| `-k, --keep N` | Keep only N most recent backups |
 | `--age DAYS` | Remove backups older than DAYS days |
 | `-p, --prune-only` | Only prune backups without creating new one |
-| `--no-sudo` | Never attempt privilege escalation |
+| `--no-sudo` | Hard-error on an unwritable backup dir instead of advising sudo |
 | `--no-lock` | Disable lockfile mechanism (DANGEROUS) |
 | `--lock-timeout N` | Lock acquisition timeout in seconds (default: 300) |
 | `--force-unlock` | Force removal of stale locks |
@@ -274,10 +274,9 @@ stage('Backup') {
 
 ### Timeout Protection
 
-All interactive prompts have built-in timeouts:
+All interactive prompts have built-in timeouts (auto-answer "no"/"N" on expiry):
 - Directory creation: 30 seconds
-- Restore confirmation: 30 seconds  
-- Checkpoint selection: 60 seconds
+- Restore overwrite confirmation: 30 seconds
 
 ## Backup Directory Locations
 
@@ -295,10 +294,12 @@ The full canonical source path (with leading `/` stripped) is used as the subdir
 
 ### Privilege Management
 
-- **Automatic Detection**: Checkpoint only requests sudo when the backup directory requires it
+Checkpoint never runs `sudo` itself. It checks whether the backup directory is writable and acts accordingly:
+
+- **Writability Detection**: Determines whether the current user can write to the backup directory
 - **Non-Root Friendly**: Regular users can backup to any writable directory without sudo
-- **Explicit Control**: Use `--no-sudo` to prevent any privilege escalation
-- **Smart Escalation**: If a directory needs privileges and sudo is available, checkpoint will automatically escalate
+- **Advice, Not Escalation**: When the directory needs root, checkpoint exits with guidance to re-run under `sudo` (or pick a writable directory)
+- **Explicit Control**: Use `--no-sudo` to turn an unwritable backup directory into an immediate error instead of advising sudo
 
 ```bash
 # Force non-root operation
@@ -349,7 +350,7 @@ This means:
 ### Performance Characteristics
 
 - **Backup Speed**: Limited by rsync performance and storage I/O
-- **Comparison Speed**: Optimized with size-based verification for large datasets
+- **Comparison Speed**: Byte-level file comparison (`cmp`) with optional pattern filtering
 - **Scalability**: Handles projects from small configs to large codebases
 - **Memory Usage**: Minimal footprint, primarily shell variables
 
@@ -370,11 +371,14 @@ bcscheck checkpoint
 # Run all test suites
 bats tests/*.bats
 
-# Run individual test suites
-bats tests/test_checkpoint.bats    # Core functionality (28 tests)
-bats tests/test_locking.bats       # Concurrency protection (10 tests)
-bats tests/test_atomic.bats        # Atomic operations (6 tests)
-bats tests/test_nonroot.bats       # Non-root user operations (9 tests)
+# Run individual test suites (74 tests total)
+bats tests/test_checkpoint.bats        # Core functionality (28 tests)
+bats tests/test_locking.bats           # Concurrency protection (10 tests)
+bats tests/test_nonroot.bats           # Non-root user operations (9 tests)
+bats tests/test_high_findings.bats     # High-severity review regressions (7 tests)
+bats tests/test_low_findings.bats      # Low-severity review regressions (8 tests)
+bats tests/test_medium_findings.bats   # Medium-severity review regressions (6 tests)
+bats tests/test_atomic.bats            # Atomic operations (6 tests)
 
 # Run specific test by name
 bats tests/test_checkpoint.bats -f "backup creation"
@@ -403,7 +407,7 @@ bats -v tests/test_checkpoint.bats
 
 ### Common Issues
 
-**Permission Denied**: Use `--no-sudo` for user-accessible directories or ensure sudo access.
+**Permission Denied**: Back up to a writable directory (e.g. under `$HOME`), or re-run with `sudo` for a root-owned backup location. `--no-sudo` makes an unwritable target a hard error instead of advising sudo.
 
 **Insufficient Disk Space**: Check available space in backup directory before large operations.
 
@@ -422,7 +426,7 @@ checkpoint --restore --diff
 
 - **Input Validation**: Strict pattern matching prevents injection attacks
 - **Path Protection**: Prevents directory traversal attacks
-- **Privilege Management**: Optional sudo with explicit bypass option
+- **Privilege Management**: Never self-escalates; advises sudo only when the backup directory needs it
 
 ## License
 
