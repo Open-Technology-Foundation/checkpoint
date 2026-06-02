@@ -8,7 +8,7 @@
 #        checkpoint --list [-d DIR]
 #        checkpoint --restore [--from ID] [--to DIR]
 #
-# Version: 1.7.6
+# Version: 1.7.7
 # License: GPL-3.0
 
 # Require Bash >= 5.2 before any version-gated feature (shift_verbose, ${var@Q},
@@ -24,7 +24,7 @@ declare -rx PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 declare -x LC_ALL=C
 
 # Core configuration
-declare -r VERSION=1.7.6
+declare -r VERSION=1.7.7
 #shellcheck disable=SC2155
 declare -r SCRIPT_PATH=$(realpath -- "$0")
 declare -r SCRIPT_NAME=${SCRIPT_PATH##*/}
@@ -669,17 +669,21 @@ _resolve_checkpoint() {
 # Compare checkpoints with each other or with current directory state
 
 # _detect_diff_tool: Find the best available diff tool
-# Sets the caller's local variables diff_tool, diff_opts, diff_name (relies on
-# the caller having declared them local — see compare_files/compare_checkpoints)
+# Returns the chosen tool through caller-supplied variable names (namerefs),
+# rather than relying on dynamic scoping.
+# Args: $1 - name of caller var to receive the tool command
+#       $2 - name of caller array var to receive the tool options
+#       $3 - name of caller var to receive the display name
 # Returns: always 0; plain diff is the guaranteed fallback when delta/colordiff
 #          are unavailable or stdout is not a TTY
 _detect_diff_tool() {
+  local -n _dt_tool=$1 _dt_opts=$2 _dt_name=$3
   if command -v delta &>/dev/null && [[ -t 1 ]]; then
-    diff_tool='delta'; diff_opts=(--features side-by-side); diff_name='delta'
+    _dt_tool='delta'; _dt_opts=(--features side-by-side); _dt_name='delta'
   elif command -v colordiff &>/dev/null && [[ -t 1 ]]; then
-    diff_tool='colordiff'; diff_opts=(-u); diff_name='colordiff'
+    _dt_tool='colordiff'; _dt_opts=(-u); _dt_name='colordiff'
   else
-    diff_tool='diff'; diff_opts=(-u); diff_name='diff'
+    _dt_tool='diff'; _dt_opts=(-u); _dt_name='diff'
   fi
 }
 
@@ -709,7 +713,7 @@ compare_files() {
   fi
 
   # Find the best diff tool available
-  _detect_diff_tool || return 1
+  _detect_diff_tool diff_tool diff_opts diff_name || return 1
 
   # Display header information with enhanced formatting
   {
@@ -858,7 +862,7 @@ compare_checkpoints() {
   local -- diff_name='diff'
 
   # Find the best diff tool available
-  _detect_diff_tool || return 1
+  _detect_diff_tool diff_tool diff_opts diff_name || return 1
 
   # Display header information with enhanced formatting
   {

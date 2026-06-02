@@ -434,9 +434,13 @@ This project is licensed under the GPL-3.0 License - see the [LICENSE](LICENSE) 
 
 ## Version
 
-Current version: **1.7.6**
+Current version: **1.7.7**
 
 ### Recent Features
+
+#### v1.7.7 - BCS Refactor and Documentation Accuracy
+- **`_detect_diff_tool` hardened (BCS0202)**: the diff-tool detector returns its result through explicit `local -n` namerefs instead of dynamic scoping into caller locals, clearing the lone bcscheck core-tier finding
+- **Documentation synced to behavior**: corrected the privilege-handling docs (checkpoint never self-escalates — it detects writability and advises sudo), removed a fabricated prompt timeout, refreshed the test inventory (7 suites / 74 tests), documented `-k`, and expanded the manpage EXIT STATUS to the full set of codes
 
 #### v1.7.6 - Critical Review Low-Severity Fixes
 - **Hardlinking matches its documented default**: when the `hardlink` tool is installed it is auto-enabled (the docs always said "default if available"); `--no-hardlink` still opts out

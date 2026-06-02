@@ -19,6 +19,9 @@
 #      G1 (guard): succeeds on a normal directory
 #      G2 (RED): parses available space despite a wrapped df device name
 #
+# BCS0202 (RED): _detect_diff_tool returns its result via local -n namerefs
+#      instead of dynamic scoping (resolves the lone bcscheck core-tier finding).
+#
 # B (diff/compare-as-viewers) and C (stale comment) are comment/doc-only and
 # are covered by the existing exit-0 diff/compare tests and the MED#4 version
 # parity test; they have no dedicated test here.
@@ -211,6 +214,25 @@ count_backups() {
   local rc=0
   check_disk_space "$TEST_BACKUP_DIR" || rc=$?
   [ "$rc" -eq 0 ]
+}
+
+# BCS0202 -----------------------------------------------------------------
+@test "BCS0202: _detect_diff_tool writes through namerefs to caller-named vars" {
+  # Extract the real function and call it with CUSTOM target names. The old
+  # dynamic-scoping version ignored its arguments and wrote to fixed names
+  # (diff_tool/diff_opts/diff_name), so custom-named targets stayed empty.
+  eval "$(awk '/^_detect_diff_tool\(\) \{$/,/^}$/' "$CHECKPOINT")"
+
+  local -- dt_tool='' dt_disp=''
+  local -a dt_opts=()
+  _detect_diff_tool dt_tool dt_opts dt_disp
+
+  # The nameref contract populates the caller-named targets (tool/name are
+  # always set to the same value, opts is non-empty); environment-independent.
+  [ -n "$dt_tool" ]
+  [ -n "$dt_disp" ]
+  [ "${#dt_opts[@]}" -gt 0 ]
+  [ "$dt_tool" = "$dt_disp" ]
 }
 
 #fin
