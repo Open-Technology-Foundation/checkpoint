@@ -8,7 +8,7 @@
 #        checkpoint --list [-d DIR]
 #        checkpoint --restore [--from ID] [--to DIR]
 #
-# Version: 1.7.3
+# Version: 1.7.4
 # License: GPL-3.0
 set -euo pipefail
 shopt -s inherit_errexit shift_verbose extglob nullglob
@@ -18,7 +18,7 @@ declare -rx PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 declare -x LC_ALL=C
 
 # Core configuration
-declare -r VERSION=1.7.3
+declare -r VERSION=1.7.4
 #shellcheck disable=SC2155
 declare -r SCRIPT_PATH=$(realpath -- "$0")
 declare -r SCRIPT_NAME=${SCRIPT_PATH##*/}
@@ -421,8 +421,25 @@ acquire_lock() {
         continue
       fi
       if [[ -f $LOCK_DIR/pid ]]; then
-        lock_pid=$(<"$LOCK_DIR/pid") || lock_pid=0
-        lock_timestamp=$(<"$LOCK_DIR/timestamp") || lock_timestamp=0
+        # Read lock metadata into plain strings and validate as integers before
+        # any arithmetic use. Assigning untrusted file contents to a declare -i
+        # variable arithmetic-evaluates them, executing embedded command
+        # substitutions (e.g. an array-subscript payload in the pid file).
+        local -- lock_pid_raw lock_ts_raw
+        lock_pid_raw=$(<"$LOCK_DIR/pid") || lock_pid_raw=''
+        [[ $lock_pid_raw =~ ^[0-9]+$ ]] || lock_pid_raw=0
+        lock_pid=$lock_pid_raw
+
+        # Guard the timestamp read: a missing file makes $(<file) fail at the
+        # redirection open, which terminates the shell under errexit before the
+        # || fallback can run.
+        if [[ -f $LOCK_DIR/timestamp ]]; then
+          lock_ts_raw=$(<"$LOCK_DIR/timestamp") || lock_ts_raw=''
+        else
+          lock_ts_raw=''
+        fi
+        [[ $lock_ts_raw =~ ^[0-9]+$ ]] || lock_ts_raw=0
+        lock_timestamp=$lock_ts_raw
 
         # Check if the process is still running
         if ! kill -0 "$lock_pid" 2>/dev/null; then
@@ -488,8 +505,10 @@ release_lock() {
   if [[ -d $target_lock_dir ]]; then
     # Verify we own the lock by checking PID
     if [[ -f $target_lock_dir/pid ]]; then
-      local -i lock_pid
-      lock_pid=$(<"$target_lock_dir/pid") || lock_pid=0
+      local -- lock_pid_raw
+      lock_pid_raw=$(<"$target_lock_dir/pid") || lock_pid_raw=''
+      [[ $lock_pid_raw =~ ^[0-9]+$ ]] || lock_pid_raw=0
+      local -i lock_pid=$lock_pid_raw
       if ((lock_pid == $$)); then
         # We own the lock, safe to remove
         _validate_lock_path "$target_lock_dir"
@@ -577,18 +596,34 @@ _should_skip() {
 # Globals: TIMESTAMP_PATTERN (read)
 _resolve_checkpoint() {
   local -- backup_dir=$1 checkpoint_id=$2 label=${3:-Checkpoint}
+
+  # Reject ids that could escape the backup directory or name a non-checkpoint.
+  if [[ -n $checkpoint_id && ( $checkpoint_id == */* \
+        || $checkpoint_id == '.' || $checkpoint_id == '..' ) ]]; then
+    die 22 "$label ${checkpoint_id@Q} is not a valid checkpoint id"
+  fi
+
+  local -a matches=()
+  # SC2053: the unquoted RHS glob match against TIMESTAMP_PATTERN is intentional.
+  #shellcheck disable=SC2053
   if [[ -z $checkpoint_id ]]; then
-    local -- result
-    result=$(find "$backup_dir" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | sort -r | head -n 1)
-    [[ -n $result ]] || die 1 "No checkpoints found in ${backup_dir@Q}"
-    echo "$result"
-  elif [[ -d $backup_dir/$checkpoint_id ]]; then
+    # Newest checkpoint. mapfile + slice instead of `sort -r | head -n1`:
+    # under pipefail, head closing the pipe makes sort die on SIGPIPE (exit
+    # 141) once the listing exceeds the pipe buffer, aborting the whole script.
+    mapfile -t matches < <(find "$backup_dir" -maxdepth 1 -type d \
+      -name "$TIMESTAMP_PATTERN" | sort -r)
+    ((${#matches[@]})) || die 1 "No checkpoints found in ${backup_dir@Q}"
+    echo "${matches[0]}"
+  elif [[ -d $backup_dir/$checkpoint_id && $checkpoint_id == $TIMESTAMP_PATTERN ]]; then
     echo "$backup_dir/$checkpoint_id"
   else
-    local -- result
-    result=$(find "$backup_dir" -maxdepth 1 -type d -name "*$checkpoint_id*" | sort -r | head -n 1)
-    [[ -n $result ]] || die 1 "$label ${checkpoint_id@Q} not found in ${backup_dir@Q}"
-    echo "$result"
+    # Partial match, constrained to real checkpoints (both -name filters AND,
+    # so .tmp.* and .checkpoint.lock can never resolve).
+    mapfile -t matches < <(find "$backup_dir" -maxdepth 1 -type d \
+      -name "$TIMESTAMP_PATTERN" -name "*$checkpoint_id*" | sort -r)
+    ((${#matches[@]})) \
+      || die 1 "$label ${checkpoint_id@Q} not found in ${backup_dir@Q}"
+    echo "${matches[0]}"
   fi
 }
 
@@ -991,31 +1026,31 @@ restore_backup() {
   # Warning for overwriting existing files
   local -a _entries=("$target_dir"/*)
   if [[ -d $target_dir ]] && ((${#_entries[@]})) && ((!dry_run)); then
-    if ((VERBOSE)); then
-      warn "Target directory ${target_dir@Q} is not empty."
+    # The overwrite confirmation is a safety gate and must run regardless of
+    # verbosity: -q suppresses chatter, it must not silently skip the prompt.
+    ((VERBOSE)) && warn "Target directory ${target_dir@Q} is not empty."
 
-      # Check if we're in a non-interactive environment or if CHECKPOINT_AUTO_CONFIRM is set
-      if [[ ! -t 0 || -n ${CHECKPOINT_AUTO_CONFIRM:-} ]]; then
-        info 'Auto-confirming: non-interactive mode' \
-             'or CHECKPOINT_AUTO_CONFIRM is set'
-      else
-        # Interactive prompt with timeout
-        local -- response=''
-        local -i timeout_secs=30
+    # Auto-confirm only when non-interactive or CHECKPOINT_AUTO_CONFIRM is set.
+    if [[ ! -t 0 || -n ${CHECKPOINT_AUTO_CONFIRM:-} ]]; then
+      ((VERBOSE)) && info 'Auto-confirming: non-interactive mode' \
+                          'or CHECKPOINT_AUTO_CONFIRM is set'
+    else
+      # Interactive prompt with timeout
+      local -- response=''
+      local -i timeout_secs=30
 
-        # Inform user about timeout
-        >&2 printf 'This may overwrite existing files. Continue? [y/N] '
-        >&2 echo "(Automatically answering 'N' in $timeout_secs seconds)"
+      # Inform user about timeout
+      >&2 printf 'This may overwrite existing files. Continue? [y/N] '
+      >&2 echo "(Automatically answering 'N' in $timeout_secs seconds)"
 
-        # Set up timeout reading using read with -t option
-        if ! read -r -t "$timeout_secs" response; then
-          >&2 printf '\nPrompt timed out after %d seconds.\n' "$timeout_secs"
-          die 24 'Restoration cancelled due to timeout'
-        fi
+      # Set up timeout reading using read with -t option
+      if ! read -r -t "$timeout_secs" response; then
+        >&2 printf '\nPrompt timed out after %d seconds.\n' "$timeout_secs"
+        die 24 'Restoration cancelled due to timeout'
+      fi
 
-        if ! [[ $response =~ ^[Yy]$ ]]; then
-          die 1 'Restoration cancelled by user'
-        fi
+      if ! [[ $response =~ ^[Yy]$ ]]; then
+        die 1 'Restoration cancelled by user'
       fi
     fi
   fi
@@ -1040,8 +1075,11 @@ restore_backup() {
   if ((${#file_patterns[@]})); then
     info 'Restoring specific files/patterns'
 
-    # Rsync with specific file patterns
-    local -a include_args=()
+    # Rsync with specific file patterns. The leading --include=*/ lets rsync
+    # descend into directories; without it, intermediate dirs are pruned before
+    # their contents are evaluated and patterns like 'docs/*.md' match nothing.
+    local -a include_args=('--include=*/')
+    local -- pattern
     for pattern in "${file_patterns[@]}"; do
       include_args+=("--include=$pattern")
     done
@@ -1554,8 +1592,23 @@ main() {
     fi
   fi
 
-  # All operations successful - atomically rename temp directory to final name
-  if ! mv "$TEMP_BACKUP_DIR" "$fullbackup_dir"; then
+  # Avoid clobbering an existing checkpoint (same-second timestamp or reused
+  # --suffix). Without this, mv would nest the temp dir inside the existing
+  # checkpoint and return 0, silently reporting a stale backup as success.
+  # Pick a unique name so the new data is preserved and the existing checkpoint
+  # is never corrupted.
+  if [[ -e $fullbackup_dir ]]; then
+    local -i collision_seq=1
+    while [[ -e ${fullbackup_dir}-${collision_seq} ]]; do
+      collision_seq+=1
+    done
+    fullbackup_dir="${fullbackup_dir}-${collision_seq}"
+  fi
+
+  # All operations successful - atomically rename temp directory to final name.
+  # -T treats the destination as a normal name, so a residual collision fails
+  # loudly instead of nesting the temp dir inside it.
+  if ! mv -T "$TEMP_BACKUP_DIR" "$fullbackup_dir"; then
     # If rename fails, try to clean up
     rm -rf "$TEMP_BACKUP_DIR"
     die 5 'Failed to finalize backup (atomic rename failed)'

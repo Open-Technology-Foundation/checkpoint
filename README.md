@@ -430,9 +430,18 @@ This project is licensed under the GPL-3.0 License - see the [LICENSE](LICENSE) 
 
 ## Version
 
-Current version: **1.7.1**
+Current version: **1.7.4**
 
 ### Recent Features
+
+#### v1.7.4 - Critical Review Security and Data-Safety Fixes
+- **Lock arithmetic injection fixed**: Lock PID/timestamp files are now read as strings and integer-validated before use, instead of being assigned to `declare -i` variables (which arithmetic-evaluate — and thus execute — embedded command substitutions)
+- **Quiet mode no longer skips restore confirmation**: The overwrite-confirmation safety gate now runs regardless of `-q`; only its informational output is suppressed
+- **Checkpoint-ID path traversal blocked**: `--from`/`--compare-with` reject ids containing path separators or `..`, and resolution is constrained to real `TIMESTAMP_PATTERN` checkpoints (never `.tmp.*` or the lock dir)
+- **Selective restore descends into subdirectories**: `--files 'docs/*.md'` now restores matching files in nested directories (added `--include=*/`)
+- **Timestamp collisions no longer corrupt backups**: A same-second/reused-suffix name now gets a unique `-N` suffix and `mv -T` is used, instead of silently nesting the new backup inside the existing checkpoint and reporting stale data as success
+- **Lock read no longer crashes on a missing timestamp file**: The timestamp read is guarded so a partial lock no longer aborts the script under `errexit`
+- **Restore/compare no longer abort via SIGPIPE**: Checkpoint resolution uses `mapfile` instead of `find | sort -r | head`, which could make `sort` die on a closed pipe with large checkpoint counts
 
 #### v1.7.1 - BCS Compliance and Bug Fixes
 - **UPPER_CASE globals**: All 23 global configuration variables renamed to UPPER_CASE convention for clear distinction from local variables
