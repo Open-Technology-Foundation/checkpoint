@@ -430,9 +430,17 @@ This project is licensed under the GPL-3.0 License - see the [LICENSE](LICENSE) 
 
 ## Version
 
-Current version: **1.7.5**
+Current version: **1.7.6**
 
 ### Recent Features
+
+#### v1.7.6 - Critical Review Low-Severity Fixes
+- **Hardlinking matches its documented default**: when the `hardlink` tool is installed it is auto-enabled (the docs always said "default if available"); `--no-hardlink` still opts out
+- **Honest restore file counts**: a restore reports the number of files rsync actually transferred (parsed from `--stats`), not a count of everything already in the target; a selective restore that matches nothing now warns instead of silently "succeeding"
+- **Editor-backup files no longer mis-reported by diff**: `_should_skip` now matches `*~`/`~*` as filename globs against the basename, so `--diff`/`--compare-with` stop flagging excluded editor-backup files as "only in source"
+- **`--list` survives an unreadable checkpoint**: the per-checkpoint `du` is guarded, so one permission-denied directory no longer aborts the whole listing under `set -e`
+- **Disk-space check hardened**: `check_disk_space` uses single-line POSIX `df -P` (a long, wrapped device name no longer mis-parses the Available column) and guards both `du` and `df`
+- **Diff/compare documented as viewers**: `--help` and the manpage now state that `--diff`/`--compare-with` always exit 0, whether or not differences are found
 
 #### v1.7.5 - Critical Review Medium-Severity Fixes
 - **Stale-lock recovery hardened**: A lock with an empty or non-positive PID is now reclaimed instead of being treated as alive (`kill -0 0` targets the caller's own process group and would otherwise block backups for up to 24h)

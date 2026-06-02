@@ -1,0 +1,216 @@
+#!/usr/bin/env bats
+
+# test_low_findings.bats - Regression tests for the script-level Low-severity
+# findings from the v1.7.5 critical review (shipped as v1.7.6).
+#
+# Each fixable finding gets a test written RED first (failing against the
+# unpatched script for the right reason) and GREEN after its fix lands.
+#
+# Covered:
+#   A. --hardlink auto-enables when the hardlink tool is present
+#      A1 (RED): no flag -> unchanged file shares an inode across checkpoints
+#      A2 (guard): --no-hardlink -> inodes differ (opt-out still works)
+#   D. Honest restore file count + zero-match warning
+#      D1 (RED): selective restore reports transferred count, not whole-target
+#      D2 (RED): zero-match selective restore warns nothing matched
+#   E. _should_skip glob bug: editor-backup files (*~) wrongly reported by diff
+#   F. list-mode du is unguarded -> one unreadable checkpoint aborts --list
+#   G. check_disk_space mis-measures available space on wrapped df device names
+#      G1 (guard): succeeds on a normal directory
+#      G2 (RED): parses available space despite a wrapped df device name
+#
+# B (diff/compare-as-viewers) and C (stale comment) are comment/doc-only and
+# are covered by the existing exit-0 diff/compare tests and the MED#4 version
+# parity test; they have no dedicated test here.
+
+setup() {
+  TEST_DIR="$( cd "$( dirname "$BATS_TEST_FILENAME" )" >/dev/null 2>&1 && pwd )"
+  PROJECT_ROOT="$( cd "$TEST_DIR/.." >/dev/null 2>&1 && pwd )"
+  CHECKPOINT="$PROJECT_ROOT/checkpoint"
+
+  export TEST_TEMP_DIR
+  TEST_TEMP_DIR="$(mktemp -d)"
+  export TEST_SOURCE_DIR="$TEST_TEMP_DIR/source"
+  export TEST_BACKUP_DIR="$TEST_TEMP_DIR/backups"
+
+  mkdir -p "$TEST_SOURCE_DIR" "$TEST_BACKUP_DIR"
+  echo "test file 1 content" > "$TEST_SOURCE_DIR/file1.txt"
+  echo "test file 2 content" > "$TEST_SOURCE_DIR/file2.txt"
+
+  export TIMESTAMP_PATTERN='20[0-9][0-9][0-1][0-9][0-3][0-9]_[0-2][0-9][0-5][0-9][0-5][0-9]*'
+  unset CHECKPOINT_AUTO_CONFIRM
+}
+
+teardown() {
+  [[ -d $TEST_TEMP_DIR ]] && rm -rf "$TEST_TEMP_DIR"
+}
+
+count_backups() {
+  find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l
+}
+
+# A1 ----------------------------------------------------------------------
+@test "LOW#A1: hardlinking auto-enables when the tool is present" {
+  command -v hardlink >/dev/null || skip "hardlink tool not installed"
+
+  # File must exceed hardlink's --minimum-size 1K to be link-eligible.
+  printf 'x%.0s' {1..2048} > "$TEST_SOURCE_DIR/bigfile.txt"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local b1="$output"
+
+  # A new file makes the second checkpoint a distinct incremental.
+  echo "added later" > "$TEST_SOURCE_DIR/added.txt"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local b2="$output"
+
+  [ "$b1" != "$b2" ]
+  # With no flag, the unchanged file must share an inode across checkpoints.
+  [ "$(stat -c %i "$b1/bigfile.txt")" = "$(stat -c %i "$b2/bigfile.txt")" ]
+}
+
+# A2 ----------------------------------------------------------------------
+@test "LOW#A2: --no-hardlink opts out of auto hardlinking" {
+  command -v hardlink >/dev/null || skip "hardlink tool not installed"
+
+  printf 'x%.0s' {1..2048} > "$TEST_SOURCE_DIR/bigfile.txt"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --no-hardlink -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local b1="$output"
+
+  echo "added later" > "$TEST_SOURCE_DIR/added.txt"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --no-hardlink -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local b2="$output"
+
+  [ "$b1" != "$b2" ]
+  # --no-hardlink must keep the copies independent (distinct inodes).
+  [ "$(stat -c %i "$b1/bigfile.txt")" != "$(stat -c %i "$b2/bigfile.txt")" ]
+}
+
+# D1 ----------------------------------------------------------------------
+@test "LOW#D1: selective restore reports transferred count, not whole-target" {
+  mkdir -p "$TEST_SOURCE_DIR/docs"
+  printf 'aaaa\n' > "$TEST_SOURCE_DIR/docs/a.md"
+  printf 'bbbb\n' > "$TEST_SOURCE_DIR/docs/b.md"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id="${output##*/}"
+
+  local restore_dir="$TEST_TEMP_DIR/restore"
+  mkdir -p "$restore_dir"
+  # Pre-existing unrelated files would inflate a naive whole-target count.
+  printf 'x\n' > "$restore_dir/unrelated1.txt"
+  printf 'y\n' > "$restore_dir/unrelated2.txt"
+  printf 'z\n' > "$restore_dir/unrelated3.txt"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore --from "$id" \
+    --to "$restore_dir" --files 'docs/*.md' -v
+
+  [ "$status" -eq 0 ]
+  # Exactly 2 files were transferred; the report must say 2, not 5.
+  [[ "$output" =~ "(2 files)" ]]
+}
+
+# D2 ----------------------------------------------------------------------
+@test "LOW#D2: zero-match selective restore warns that nothing matched" {
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id="${output##*/}"
+
+  local restore_dir="$TEST_TEMP_DIR/restore"
+  mkdir -p "$restore_dir"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore --from "$id" \
+    --to "$restore_dir" --files '*.nonexistent_ext' -v
+
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "No files matched" ]]
+}
+
+# E -----------------------------------------------------------------------
+@test "LOW#E: editor-backup file (*~) is skipped in diff, not flagged source-only" {
+  printf 'real\n' > "$TEST_SOURCE_DIR/notes.txt"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id="${output##*/}"
+
+  # Editor backup created after the checkpoint; excluded from backups, so a
+  # naive compare wrongly flags it as "only in source".
+  printf 'editor backup\n' > "$TEST_SOURCE_DIR/notes.txt~"
+
+  # Pass the source dir explicitly so the diff target is TEST_SOURCE_DIR
+  # (otherwise SOURCE_DIR/RESTORE_TARGET default to the caller's PWD).
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore --from "$id" --diff -v "$TEST_SOURCE_DIR"
+
+  [ "$status" -eq 0 ]
+  [[ ! "$output" =~ "notes.txt~" ]]
+}
+
+# F -----------------------------------------------------------------------
+@test "LOW#F: --list survives an unreadable checkpoint and still exits 0" {
+  [[ $EUID -eq 0 ]] && skip "chmod 000 does not restrict root"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  echo "extra" > "$TEST_SOURCE_DIR/file_extra.txt"
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+
+  # Make the oldest checkpoint unreadable so du fails on it mid-loop.
+  local victim
+  victim=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | sort | head -n1)
+  [ -n "$victim" ]
+  chmod 000 "$victim"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --list
+  local rc=$status
+  chmod 755 "$victim"   # restore so teardown can clean up
+
+  [ "$rc" -eq 0 ]
+}
+
+# G1 ----------------------------------------------------------------------
+@test "LOW#G1: check_disk_space succeeds on a normal directory" {
+  # Exercise the REAL function extracted from the script (not a copy).
+  SOURCE_DIR="$TEST_SOURCE_DIR"
+  eval "$(awk '/^check_disk_space\(\) \{$/,/^}$/' "$CHECKPOINT")"
+
+  local rc=0
+  check_disk_space "$TEST_BACKUP_DIR" || rc=$?
+  [ "$rc" -eq 0 ]
+}
+
+# G2 ----------------------------------------------------------------------
+@test "LOW#G2: check_disk_space parses available space despite a wrapped df line" {
+  SOURCE_DIR="$TEST_SOURCE_DIR"
+
+  # Mock df: a long device name wraps under -k (legacy) but stays single-line
+  # under -P (POSIX). Mock du: report a tiny source size so space is ample.
+  df() {
+    if [[ "$*" == *-P* ]]; then
+      printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted'
+      printf '%s\n' '/dev/mapper/very-long-logical-volume-name 104857600 4096 99999999 1% /'
+    else
+      printf '%s\n' 'Filesystem 1K-blocks Used Available Use% Mounted'
+      printf '%s\n' '/dev/mapper/very-long-logical-volume-name-that-wraps'
+      printf '%s\n' '            104857600 4096 99999999 1% /'
+    fi
+  }
+  du() { printf '100\tx\n'; }
+
+  eval "$(awk '/^check_disk_space\(\) \{$/,/^}$/' "$CHECKPOINT")"
+
+  local rc=0
+  check_disk_space "$TEST_BACKUP_DIR" || rc=$?
+  [ "$rc" -eq 0 ]
+}
+
+#fin

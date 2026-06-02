@@ -1,7 +1,7 @@
 .\" checkpoint.1 - manpage for checkpoint utility
-.\" Generated for checkpoint v1.7.5
+.\" Generated for checkpoint v1.7.6
 .\"
-.TH CHECKPOINT 1 "June 2026" "checkpoint 1.7.5" "User Commands"
+.TH CHECKPOINT 1 "June 2026" "checkpoint 1.7.6" "User Commands"
 .SH NAME
 checkpoint \- create and restore timestamped directory snapshots
 .SH SYNOPSIS
@@ -113,11 +113,13 @@ Target directory for restoration. Defaults to the original source directory.
 Preview changes without actually restoring files.
 .TP
 \fB\-\-diff\fR
-Show differences between current files and the checkpoint.
+Show differences between current files and the checkpoint. This is a viewer
+and always exits 0, whether or not differences are found.
 .TP
 \fB\-\-compare\-with\fR \fIID\fR
 Compare two checkpoints with each other. Use with \fB\-\-from\fR to specify
-the first checkpoint.
+the first checkpoint. This is a viewer and always exits 0, whether or not
+differences are found.
 .TP
 \fB\-\-detailed\fR
 Show detailed output when comparing checkpoints.

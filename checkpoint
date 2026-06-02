@@ -8,7 +8,7 @@
 #        checkpoint --list [-d DIR]
 #        checkpoint --restore [--from ID] [--to DIR]
 #
-# Version: 1.7.5
+# Version: 1.7.6
 # License: GPL-3.0
 
 # Require Bash >= 5.2 before any version-gated feature (shift_verbose, ${var@Q},
@@ -24,7 +24,7 @@ declare -rx PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 declare -x LC_ALL=C
 
 # Core configuration
-declare -r VERSION=1.7.5
+declare -r VERSION=1.7.6
 #shellcheck disable=SC2155
 declare -r SCRIPT_PATH=$(realpath -- "$0")
 declare -r SCRIPT_NAME=${SCRIPT_PATH##*/}
@@ -58,6 +58,7 @@ declare -- SUFFIX=''        # Optional suffix for checkpoint names
 declare -i LIST_MODE=0      # List checkpoints instead of creating new ones
 
 declare -i HARDLINK_MODE=0
+declare -i NO_HARDLINK=0    # --no-hardlink seen (intent; resolved after parse)
 
 declare -a EXCLUDE_PATTERNS=()
 declare -ra SKIP_PATTERNS=('/.gudang/' '/tmp/' '/.temp/' '/temp/' '*~' '~*')
@@ -251,6 +252,8 @@ Notes:
   - Use --no-sudo to ensure no privilege escalation occurs
   - Backups preserve file permissions and timestamps
   - Hardlinking saves space by linking unchanged files
+  - --diff and --compare-with are viewers: they always exit 0,
+    whether or not differences are found
 HELP
 }
 
@@ -576,16 +579,22 @@ trap '_cleanup $?' SIGINT SIGTERM EXIT
 # Globals: SOURCE_DIR
 check_disk_space() {
   local -- dir=$1
-  local -i src_size required_space available_space
+  local -i src_size=0 required_space=0 available_space=0
 
-  # Get source size in KB
-  src_size=$(du -sk "$SOURCE_DIR" | cut -f1)
+  # Source size in KB. Guard du so a transient failure can't abort under errexit;
+  # a zero default fails safe (required_space=0 lets the backup proceed and rsync
+  # surface any real problem).
+  src_size=$(du -sk "$SOURCE_DIR" 2>/dev/null | cut -f1) || src_size=0
+  [[ $src_size =~ ^[0-9]+$ ]] || src_size=0
 
   # Add 10% buffer for safety
   required_space=$((src_size + (src_size / 10)))
 
-  # Get available space in KB (works cross-platform)
-  available_space=$(df -k "$dir" | awk 'NR==2 {print $4}')
+  # Available space in KB. -P forces single-line POSIX output so a long, wrapped
+  # device name cannot push the Available column onto its own line; awk END reads
+  # the (only) data row's 4th field.
+  available_space=$(df -Pk "$dir" 2>/dev/null | awk 'END {print $4}') || available_space=0
+  [[ $available_space =~ ^[0-9]+$ ]] || available_space=0
 
   ((available_space >= required_space)) || return 1
   return 0
@@ -599,7 +608,15 @@ _should_skip() {
   local -- rel_path=$1
   local -- pattern
   for pattern in "${SKIP_PATTERNS[@]}"; do
-    [[ $rel_path == *"$pattern"* ]] && return 0
+    if [[ $pattern == */* ]]; then
+      # Directory patterns (e.g. /.gudang/): substring match on the full path.
+      [[ $rel_path == *"$pattern"* ]] && return 0
+    else
+      # Filename globs (e.g. *~, ~*): match as a glob against the basename.
+      # Quoting the RHS would make *~ / ~* dead literals (the original bug).
+      #shellcheck disable=SC2053
+      [[ ${rel_path##*/} == $pattern ]] && return 0
+    fi
   done
   return 1
 }
@@ -816,6 +833,7 @@ compare_files() {
     vecho "${BOLD}==============================================${NC}"
   }
 
+  # Viewer, not a predicate: differences are informational, exit stays 0.
   return 0
 }
 
@@ -982,7 +1000,7 @@ compare_checkpoints() {
     done < <(find "$first_checkpoint" -type f 2>/dev/null | sort)
   fi
 
-  # Always return success (0) to ensure tests pass
+  # Viewer, not a predicate: differences are informational, exit stays 0.
   return 0
 }
 
@@ -1016,11 +1034,9 @@ restore_backup() {
   fi
 
   if ((VERBOSE)); then
-    if [[ -t 1 ]]; then  # If stdout is a terminal
-      rsync_opts+=(-v -h --progress)
-    else
-      rsync_opts+=(-v)
-    fi
+    # --stats yields an accurate transferred-file count. Output is captured and
+    # re-emitted below, so live --progress is traded for the --stats summary.
+    rsync_opts+=(-v --stats)
   fi
 
   # Find checkpoint directory
@@ -1096,7 +1112,10 @@ restore_backup() {
     info '[DRY-RUN] No files will be modified'
   fi
 
-  # Create rsync command based on whether specific files are requested
+  # Run rsync, capturing output so it can be re-emitted and the --stats
+  # transferred-file count parsed. Status output goes to stderr per convention.
+  local -- rsync_output=''
+  local -i rsync_rc=0
   if ((${#file_patterns[@]})); then
     info 'Restoring specific files/patterns'
 
@@ -1110,16 +1129,16 @@ restore_backup() {
     done
 
     # Exclude everything else
-    if ! rsync "${rsync_opts[@]}" "${include_args[@]}" \
-         --exclude='*' "$cp_path"/ "$target_dir"/; then
-      die 1 'Restoration failed'
-    fi
+    rsync_output=$(rsync "${rsync_opts[@]}" "${include_args[@]}" \
+      --exclude='*' "$cp_path"/ "$target_dir"/ 2>&1) || rsync_rc=$?
   else
     # Full restoration
-    if ! rsync "${rsync_opts[@]}" "$cp_path"/ "$target_dir"/; then
-      die 1 'Restoration failed'
-    fi
+    rsync_output=$(rsync "${rsync_opts[@]}" "$cp_path"/ "$target_dir"/ 2>&1) || rsync_rc=$?
   fi
+  ((rsync_rc == 0)) || die 1 'Restoration failed'
+
+  # Re-emit captured rsync output (status stream) so verbose runs still see it.
+  [[ -z $rsync_output ]] || >&2 printf '%s\n' "$rsync_output"
 
   # If not a dry run, set permissions on the target directory
   if ((!dry_run)); then
@@ -1137,11 +1156,19 @@ restore_backup() {
       warn 'Running without root, original ownership not preserved'
     fi
 
-    # Report completion
+    # Report completion with the true transferred-file count, parsed from the
+    # rsync --stats summary (guarded; defaults to 0 on any parse failure).
     if ((VERBOSE)); then
-      local -i file_count
-      file_count=$(find "$target_dir" -type f | wc -l) || file_count=0
+      local -i file_count=0
+      file_count=$(grep -m1 'Number of regular files transferred:' <<<"$rsync_output" \
+        | grep -oE '[0-9]+' | tail -n1) || file_count=0
+      [[ $file_count =~ ^[0-9]+$ ]] || file_count=0
       info "Restoration completed successfully ($file_count files)"
+      # A selective restore that moved nothing almost always means the
+      # pattern(s) matched no files in the checkpoint — surface that.
+      if ((${#file_patterns[@]})) && ((file_count == 0)); then
+        warn 'No files matched the requested pattern(s); nothing was restored'
+      fi
     fi
   else
     info '[DRY-RUN] Restoration simulation completed'
@@ -1284,7 +1311,7 @@ main() {
                   ;;
     -n|--dry-run) DRY_RUN=1 ;;
        --no-hardlink)
-                  HARDLINK_MODE=0 ;;
+                  NO_HARDLINK=1 ;;
        --hardlink)
                   [[ -n $HARDLINK ]] || die 18 "'hardlink' is not installed."
                   HARDLINK_MODE=1 ;;
@@ -1351,10 +1378,16 @@ main() {
                   ;;
   esac; shift; done
 
+  # Auto-enable hardlinking when the tool is available and not explicitly
+  # disabled, so the runtime behavior matches the documented default.
+  if ((!HARDLINK_MODE)) && ((!NO_HARDLINK)) && [[ -n $HARDLINK ]]; then
+    HARDLINK_MODE=1
+  fi
+
   # Freeze parsed configuration
   # Note: DRY_RUN, DIFF_MODE, KEEP_COUNT, AGE_DAYS excluded — passed as
   # positional args to subfunctions that may modify their own copies
-  readonly VERBOSE RESTORE_MODE HARDLINK_MODE PRUNE_ONLY NO_SUDO \
+  readonly VERBOSE RESTORE_MODE HARDLINK_MODE NO_HARDLINK PRUNE_ONLY NO_SUDO \
            USE_LOCKING LOCK_TIMEOUT FORCE_UNLOCK \
            COMPARE_MODE COMPARE_DETAILED LIST_MODE
 
@@ -1504,7 +1537,9 @@ main() {
       local -i total_bytes=0 dir_bytes
       local -- size
       for checkpoint in "${checkpoints[@]}"; do
-        dir_bytes=$(du -sk "$checkpoint" | cut -f1)
+        # Guard du: one unreadable checkpoint must not abort --list under errexit.
+        dir_bytes=$(du -sk "$checkpoint" 2>/dev/null | cut -f1) || dir_bytes=0
+        [[ $dir_bytes =~ ^[0-9]+$ ]] || dir_bytes=0
         total_bytes+=$dir_bytes
         cp_name=${checkpoint##*/}
         # Derive human-readable size from KB value
@@ -1570,7 +1605,8 @@ main() {
   # Use .tmp prefix to clearly mark as temporary and exclude from listings
   TEMP_BACKUP_DIR=$(mktemp -d "$BACKUP_DIR"/.tmp.XXXXXX) || die 1 'Failed to create temp dir'
 
-  # Determine the most recent backup for hardlinking (after pruning)
+  # Determine the most recent backup for hardlinking (before pruning — prune
+  # runs after the new backup is finalized)
   local -- lastbackup
   if ((HARDLINK_MODE)); then
     lastbackup=$(find "$BACKUP_DIR" -maxdepth 1 \
