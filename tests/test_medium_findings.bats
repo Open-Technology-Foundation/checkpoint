@@ -112,4 +112,28 @@ count_backups() {
   [ "$status" -ne 0 ]
 }
 
+# M5 lock (audit finding M5) ----------------------------------------------
+# A pid is only meaningful on the host that created the lock. A foreign-host
+# lock whose pid happens to be dead on THIS host must not be reclaimed via
+# kill -0 (cross-host pid reuse); it must fall to the age path and, while
+# fresh, be respected. The unpatched code never read the hostname file and
+# wrongly reclaimed the foreign lock.
+@test "MED#6: foreign-host lock with a locally-dead PID is respected, not reclaimed" {
+  mkdir -p "$TEST_BACKUP_DIR/.checkpoint.lock"
+  printf '%s\n' 'some-other-host-xyz' > "$TEST_BACKUP_DIR/.checkpoint.lock/hostname"
+
+  # A reliably-dead local PID (spawned and reaped).
+  sh -c 'exit 0' &
+  local dpid=$!
+  wait "$dpid" 2>/dev/null || true
+  printf '%s\n' "$dpid" > "$TEST_BACKUP_DIR/.checkpoint.lock/pid"
+  date -u +%s > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"   # fresh
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --lock-timeout 1 -q "$TEST_SOURCE_DIR"
+
+  [ "$status" -ne 0 ]                           # could not acquire the foreign lock
+  [ -d "$TEST_BACKUP_DIR/.checkpoint.lock" ]    # foreign lock survived
+  [ "$(count_backups)" -eq 0 ]                  # no backup created
+}
+
 #fin

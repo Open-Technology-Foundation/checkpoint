@@ -250,4 +250,25 @@ count_backups() {
   [ "$out" = "checkpoint: [I] hello world" ]
 }
 
+# H (L6) ------------------------------------------------------------------
+# A diff-only restore (--restore --diff) is read-only: it must NOT serialize
+# behind the backup/prune lock. The unpatched restore path acquired the lock
+# unconditionally, so a held lock would block a harmless preview.
+@test "LOW#H: --restore --diff runs read-only and acquires no lock" {
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id="${output##*/}"
+
+  # Hold a live lock (this bats process) so any acquisition would block.
+  mkdir -p "$TEST_BACKUP_DIR/.checkpoint.lock"
+  printf '%s\n' "$$" > "$TEST_BACKUP_DIR/.checkpoint.lock/pid"
+  printf '%s\n' "${HOSTNAME:-}" > "$TEST_BACKUP_DIR/.checkpoint.lock/hostname"
+  date -u +%s > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore --diff --from "$id" \
+    --to "$TEST_SOURCE_DIR" --lock-timeout 1 -q
+
+  [ "$status" -eq 0 ]
+}
+
 #fin

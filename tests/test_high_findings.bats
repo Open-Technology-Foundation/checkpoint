@@ -179,4 +179,63 @@ count_backups() {
   [ -f "$restore_dir/file1.txt" ]
 }
 
+# Finding 8 (H4) ----------------------------------------------------------
+# release_lock must never delete a lock it cannot prove it owns. A lock with no
+# pid file is, by definition, unprovable ownership: reclaiming orphans is
+# acquire_lock's job (it applies the grace window). The unpatched no-pid branch
+# rm -rf'd the directory and returned 0.
+@test "HIGH#8: release_lock with no pid file returns 1 and leaves the dir intact" {
+  eval "$(awk '/^release_lock\(\) \{$/,/^}$/' "$CHECKPOINT")"
+  _validate_lock_path() { :; }
+  info() { :; }
+
+  local -- lockdir="$TEST_BACKUP_DIR/.checkpoint.lock"
+  mkdir -p "$lockdir"   # deliberately no pid file
+
+  local -i rc=0
+  release_lock "$TEST_BACKUP_DIR" || rc=$?
+
+  [ "$rc" -eq 1 ]
+  [ -d "$lockdir" ]
+}
+
+# Finding 9 (H2/H3) -------------------------------------------------------
+# A lock directory that exists but has no pid file may be a peer mid-creation
+# (the mkdir→populate gap), not an orphan. acquire_lock must grant a bounded
+# grace window before reclaiming, so a concurrent creator's lock is not blown
+# away. The unpatched code rm -rf'd a pid-less lock on sight.
+@test "HIGH#9: acquire_lock grants a grace window to a pid-less lock before reclaiming" {
+  eval "$(awk '/^acquire_lock\(\) \{$/,/^}$/' "$CHECKPOINT")"
+  info() { :; }
+  error() { :; }
+  _validate_lock_path() { :; }
+  _reclaim_stale_lock() { rm -rf "$1"; }
+  die() { return "${1:-1}"; }
+
+  local -- lockdir="$TEST_BACKUP_DIR/.checkpoint.lock"
+  local -- graced="$TEST_TEMP_DIR/graced"
+  local -i LOCK_TIMEOUT=1
+  local -i FORCE_UNLOCK=0
+  local -i LOCK_GRACE_PERIOD=5
+
+  mkdir -p "$lockdir"   # pid-less: a peer just mkdir'd, not yet populated
+
+  # The grace sleep simulates the peer finishing creation with a LIVE pid.
+  sleep() {
+    touch "$graced"
+    printf '%s\n' "$$" > "$lockdir/pid"
+    date -u +%s > "$lockdir/timestamp"
+    command sleep 0.1
+  }
+
+  local -i rc=0
+  acquire_lock "$TEST_BACKUP_DIR" || rc=$?
+
+  # Grace must have fired (peer's populate observed) and the populated lock
+  # respected rather than clobbered.
+  [ -f "$graced" ]
+  [ "$rc" -ne 0 ]
+  [ -f "$lockdir/pid" ]
+}
+
 #fin

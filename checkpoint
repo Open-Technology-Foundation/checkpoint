@@ -89,6 +89,7 @@ declare -i USE_LOCKING=1    # Lockfile for concurrency protection
 declare -i LOCK_TIMEOUT=300 # Lock acquisition timeout (default: 5 minutes)
 declare -i FORCE_UNLOCK=0   # Force removal of stale locks
 declare -- LOCK_DIR=''      # Path to current lock directory
+declare -ir LOCK_GRACE_PERIOD=5 # Grace window (s) for a pid-less lock being populated
 
 # Atomic operation settings
 declare -- TEMP_BACKUP_DIR='' # Temporary directory for atomic backup operations
@@ -389,6 +390,23 @@ _validate_lock_path() {
   [[ $1 == */.checkpoint.lock ]] || die 1 "Refusing to remove non-lock path: ${1@Q}"
 }
 
+# _reclaim_stale_lock: Atomically reclaim a stale lock directory
+# Renames the lock aside in a single rename() then deletes the renamed copy.
+# The rename is the serialization point: if a concurrent acquirer already moved
+# or recreated the lock, our mv fails and we leave its fresh directory alone
+# (rather than rm -rf'ing a lock another process is about to populate). This
+# closes the check-then-rm TOCTOU window in the previous rm -rf scheme.
+# Args: $1 - Lock directory path (must end in .checkpoint.lock)
+# Returns: 0 if we performed the reclaim, 1 if another process beat us to it
+_reclaim_stale_lock() {
+  local -- lock_dir=$1
+  local -- staged="$lock_dir.stale.$$"
+  _validate_lock_path "$lock_dir"
+  mv -T "$lock_dir" "$staged" 2>/dev/null || return 1
+  rm -rf "$staged"
+  return 0
+}
+
 # acquire_lock: Create and acquire a lockfile for the given backup directory
 # Prevents concurrent operations on the same backup directory
 # Args: $1 - Backup directory path
@@ -396,7 +414,7 @@ _validate_lock_path() {
 # Globals: LOCK_DIR, LOCK_TIMEOUT, FORCE_UNLOCK, VERBOSE
 acquire_lock() {
   local -- backup_dir=$1
-  local -- lock_pid_raw lock_ts_raw
+  local -- lock_pid_raw lock_ts_raw lock_host this_host
   local -i lock_acquired=0
   local -i start_time
   start_time=$(date +%s)
@@ -404,6 +422,7 @@ acquire_lock() {
   local -i elapsed_time=0
   local -i lock_pid=0
   local -i lock_timestamp=0
+  local -i lock_mtime=0 lock_age=0 pid_is_local=1
 
   # Set lock directory path
   LOCK_DIR="$backup_dir"/.checkpoint.lock
@@ -416,70 +435,90 @@ acquire_lock() {
         || { _validate_lock_path "$LOCK_DIR"; rm -rf "$LOCK_DIR"; die 1 'Failed to write lock PID'; }
       date -u +%s > "$LOCK_DIR"/timestamp \
         || { _validate_lock_path "$LOCK_DIR"; rm -rf "$LOCK_DIR"; die 1 'Failed to write lock timestamp'; }
-      hostname > "$LOCK_DIR"/hostname 2>/dev/null ||:
+      # Record the creating host without a fork (the hostname binary is also not
+      # on the hardened PATH). Read back by the cross-host stale check below.
+      printf '%s\n' "${HOSTNAME:-}" > "$LOCK_DIR"/hostname 2>/dev/null ||:
       lock_acquired=1
       info "Lock acquired for backup directory ${backup_dir@Q}"
       return 0
     else
-      # Lock exists, check if it's stale
+      # Lock exists, decide whether it is stale.
       if [[ ! -f $LOCK_DIR/pid ]]; then
-        # No PID file — lock is incomplete/orphaned, treat as stale
+        # No PID file yet: either a peer mid-creation (the mkdir->populate gap)
+        # or a true orphan. Grant a bounded grace window keyed on the lock dir's
+        # age before reclaiming, so a lock another process is still populating is
+        # never deleted out from under it.
+        lock_mtime=$(stat -c %Y "$LOCK_DIR" 2>/dev/null) || lock_mtime=0
+        current_time=$(date +%s)
+        (( lock_age = current_time - lock_mtime ))
+        if (( lock_age < LOCK_GRACE_PERIOD )); then
+          sleep 1
+          continue
+        fi
         info 'Detected orphaned lock (no PID file), removing...'
-        _validate_lock_path "$LOCK_DIR"
-        rm -rf "$LOCK_DIR"
+        _reclaim_stale_lock "$LOCK_DIR" || true
         continue
       fi
-      if [[ -f $LOCK_DIR/pid ]]; then
-        # Read lock metadata into plain strings and validate as integers before
-        # any arithmetic use. Assigning untrusted file contents to a declare -i
-        # variable arithmetic-evaluates them, executing embedded command
-        # substitutions (e.g. an array-subscript payload in the pid file).
-        lock_pid_raw=$(<"$LOCK_DIR/pid") || lock_pid_raw=''
 
-        # A non-positive-integer PID means a corrupt/incomplete lock: reclaim it
-        # rather than probing. kill -0 0 targets our own process group and would
-        # make a dead lock look alive, blocking backups until the 24h age check.
-        if [[ ! $lock_pid_raw =~ ^[1-9][0-9]*$ ]]; then
-          info 'Detected lock with invalid PID, removing...'
-          _validate_lock_path "$LOCK_DIR"
-          rm -rf "$LOCK_DIR"
+      # Read lock metadata into plain strings and validate as integers before
+      # any arithmetic use. Assigning untrusted file contents to a declare -i
+      # variable arithmetic-evaluates them, executing embedded command
+      # substitutions (e.g. an array-subscript payload in the pid file).
+      lock_pid_raw=$(<"$LOCK_DIR/pid") || lock_pid_raw=''
+
+      # A non-positive-integer PID means a corrupt/incomplete lock: reclaim it
+      # rather than probing. kill -0 0 targets our own process group and would
+      # make a dead lock look alive, blocking backups until the 24h age check.
+      if [[ ! $lock_pid_raw =~ ^[1-9][0-9]*$ ]]; then
+        info 'Detected lock with invalid PID, removing...'
+        _reclaim_stale_lock "$LOCK_DIR" || true
+        continue
+      fi
+      lock_pid=$lock_pid_raw
+
+      # Guard the timestamp read: a missing file makes $(<file) fail at the
+      # redirection open, which terminates the shell under errexit before the
+      # || fallback can run.
+      if [[ -f $LOCK_DIR/timestamp ]]; then
+        lock_ts_raw=$(<"$LOCK_DIR/timestamp") || lock_ts_raw=''
+      else
+        lock_ts_raw=''
+      fi
+      [[ $lock_ts_raw =~ ^[0-9]+$ ]] || lock_ts_raw=0
+      lock_timestamp=$lock_ts_raw
+
+      # A PID is only meaningful on the host that created the lock. If the lock
+      # records a different host, probing the local process table with kill -0
+      # is meaningless (cross-host PID reuse), so liveness must not drive
+      # reclamation; only the age path below applies to a foreign-host lock.
+      lock_host=''
+      if [[ -f $LOCK_DIR/hostname ]]; then
+        lock_host=$(<"$LOCK_DIR/hostname") || lock_host=''
+      fi
+      this_host=${HOSTNAME:-}
+      pid_is_local=1
+      [[ -n $lock_host && $lock_host != "$this_host" ]] && pid_is_local=0
+
+      # Same-host dead process => stale lock, reclaim it.
+      if ((pid_is_local)) && ! kill -0 "$lock_pid" 2>/dev/null; then
+        info "Detected stale lock from PID $lock_pid, removing..."
+        _reclaim_stale_lock "$LOCK_DIR" || true
+        continue
+      fi
+
+      # Check if lock is too old (older than 24 hours). This is the only stale
+      # test that applies to a foreign-host lock.
+      current_time=$(date +%s)
+      if (( (current_time - lock_timestamp) > 86400 )); then
+        info 'Lock is older than 24 hours, considering it stale...'
+        if ((FORCE_UNLOCK)); then
+          _reclaim_stale_lock "$LOCK_DIR" || true
           continue
-        fi
-        lock_pid=$lock_pid_raw
-
-        # Guard the timestamp read: a missing file makes $(<file) fail at the
-        # redirection open, which terminates the shell under errexit before the
-        # || fallback can run.
-        if [[ -f $LOCK_DIR/timestamp ]]; then
-          lock_ts_raw=$(<"$LOCK_DIR/timestamp") || lock_ts_raw=''
         else
-          lock_ts_raw=''
-        fi
-        [[ $lock_ts_raw =~ ^[0-9]+$ ]] || lock_ts_raw=0
-        lock_timestamp=$lock_ts_raw
-
-        # Check if the process is still running
-        if ! kill -0 "$lock_pid" 2>/dev/null; then
-          # Process is dead, lock is stale
-          info "Detected stale lock from PID $lock_pid, removing..."
-          _validate_lock_path "$LOCK_DIR"
-          rm -rf "$LOCK_DIR"
-          continue
-        fi
-
-        # Check if lock is too old (older than 24 hours)
-        current_time=$(date +%s)
-        if (( (current_time - lock_timestamp) > 86400 )); then
-          info 'Lock is older than 24 hours, considering it stale...'
-          if ((FORCE_UNLOCK)); then
-            _validate_lock_path "$LOCK_DIR"
-            rm -rf "$LOCK_DIR"
-            continue
-          else
-            error 'Lock exists and is older than 24 hours.'
-            error "Use --force-unlock to remove it, or investigate PID $lock_pid"
-            return 1
-          fi
+          error 'Lock exists and is older than 24 hours.'
+          error "Use --force-unlock to remove it, or investigate PID $lock_pid"
+          LOCK_DIR=''
+          return 1
         fi
       fi
 
@@ -492,6 +531,7 @@ acquire_lock() {
         error "Another checkpoint process (PID: $lock_pid) is running on this backup directory"
         error 'Use --force-unlock to forcibly remove the lock' \
               "if you're sure no other process is running"
+        LOCK_DIR=''
         return 1
       fi
 
@@ -537,10 +577,10 @@ release_lock() {
         return 1
       fi
     else
-      # No PID file, remove the lock directory anyway (shouldn't happen)
-      _validate_lock_path "$target_lock_dir"
-      rm -rf "$target_lock_dir"
-      return 0
+      # No PID file: ownership is unprovable. Reclaiming an orphan is
+      # acquire_lock's job (it applies the grace window); release must never
+      # delete a lock it cannot prove it created.
+      return 1
     fi
   fi
 
@@ -1495,8 +1535,10 @@ main() {
 
   # Handle restore mode
   if ((RESTORE_MODE)); then
-    # Serialize against concurrent backups/prunes; trap releases on exit.
-    if ((USE_LOCKING)); then
+    # Serialize a real restore against concurrent backups/prunes; trap releases
+    # on exit. A diff-only restore (--diff) is read-only and must not block on
+    # the lock, so skip acquisition in that case.
+    if ((USE_LOCKING)) && ((!DIFF_MODE)); then
       acquire_lock "$BACKUP_DIR" \
         || die 16 "Failed to acquire lock for backup directory ${BACKUP_DIR@Q}"
     fi
@@ -1716,9 +1758,11 @@ main() {
     echo "$fullbackup_dir"
   fi
 
-  # Release lock after successful backup
+  # Release lock after successful backup. The EXIT trap (_cleanup) is the
+  # authoritative release; this is a best-effort early release, so a transient
+  # failure here must not abort an otherwise-successful backup under errexit.
   if ((USE_LOCKING)); then
-    release_lock "$BACKUP_DIR"
+    release_lock "$BACKUP_DIR" ||:
   fi
 }
 
