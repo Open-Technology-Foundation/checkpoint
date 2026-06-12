@@ -292,4 +292,69 @@ count_backups() {
   [ ! -f "$restore_dir/file1.txt" ]         # nothing restored
 }
 
+# J (L1) ------------------------------------------------------------------
+# check_dir_access' parent walk must self-terminate. For a relative path with
+# no '/', the unpatched ${parent_dir%/*} strip never changes the value, so the
+# walk spins forever. Bound it with timeout: an infinite loop => exit 124.
+@test "LOW#J: check_dir_access terminates on a relative non-existent path" {
+  local body
+  body=$(awk '/^check_dir_access\(\) \{$/,/^}$/' "$CHECKPOINT")
+  run timeout 5 bash -c "
+$body
+check_dir_access does-not-exist-xyz
+"
+  [ "$status" -ne 124 ]   # 124 == timeout killed an infinite loop
+}
+
+# K (L2) ------------------------------------------------------------------
+# _should_skip directory patterns must be anchored. The unpatched substring
+# test did not match a top-level 'tmp/' (rel path has no leading slash), so
+# excluded dirs at the root were wrongly diffed.
+@test "LOW#K: _should_skip anchors directory patterns" {
+  local -a SKIP_PATTERNS=('/.gudang/' '/tmp/' '/.temp/' '/temp/' '*~' '~*')
+  eval "$(awk '/^_should_skip\(\) \{$/,/^}$/' "$CHECKPOINT")"
+
+  run _should_skip 'tmp/cache.db'
+  [ "$status" -eq 0 ]           # top-level tmp/ IS skipped
+
+  run _should_skip 'contemp/keep.txt'
+  [ "$status" -ne 0 ]           # 'contemp/' must NOT be a false positive
+}
+
+# L (L3) ------------------------------------------------------------------
+# A pattern-mode checkpoint comparison without --detailed must show only the
+# summary, never a full content diff. The unpatched pattern branch always
+# dumped the diff body (the all-files branch already gated on --detailed).
+@test "LOW#L: compare-with --files without --detailed shows no content diff" {
+  printf 'v1\n' > "$TEST_SOURCE_DIR/app.js"
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id1="${output##*/}"
+
+  sleep 1   # ensure a distinct second-granularity timestamp
+  printf 'v2-different\n' > "$TEST_SOURCE_DIR/app.js"
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id2="${output##*/}"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --from "$id1" \
+    --compare-with "$id2" --files '*.js'
+  [ "$status" -eq 0 ]
+  ! echo "$output" | grep -q 'v2-different'   # no content diff body without --detailed
+}
+
+# M (L19) -----------------------------------------------------------------
+# Coverage guard: the M1 splitter change must not break flag-only bundles or a
+# trailing arg-taking option in a bundle.
+@test "LOW#M: bundled short flags parse (-qv, -nq, -vd DIR)" {
+  run "$CHECKPOINT" -qv -d "$TEST_BACKUP_DIR" "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+
+  run "$CHECKPOINT" -nq -d "$TEST_BACKUP_DIR" "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+
+  run "$CHECKPOINT" -vd "$TEST_BACKUP_DIR" "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+}
+
 #fin

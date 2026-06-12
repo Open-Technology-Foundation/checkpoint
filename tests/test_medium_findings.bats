@@ -187,4 +187,35 @@ count_backups() {
   ! printf '%s\n' "${opts2[@]}" | grep -qx -- '-x'
 }
 
+# M1 ----------------------------------------------------------------------
+# A bundled short option whose lead takes an argument must treat the remainder
+# AS that argument, e.g. -k5 -> -k 5. The unpatched splitter prepended a dash
+# (-k -5), so -k5 was rejected as an invalid number.
+@test "MED#9: bundled short option with attached argument parses (-k5, -smysuffix, -qk5)" {
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q -k5 "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q -smysuffix "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  [[ "${output##*/}" == *_mysuffix ]]
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -qk5 "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+}
+
+# M4 ----------------------------------------------------------------------
+# noarg must validate PRESENCE only. The unpatched blanket dash-ban rejected
+# legitimate option values that begin with a dash (e.g. an exclude pattern
+# '-foo', or a suffix '-tag').
+@test "MED#10: option arguments beginning with a dash are accepted (presence-only noarg)" {
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q --exclude '-foo' "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q -s '-tag' "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  # The suffix sanitizer permits '-', so '-tag' becomes the '_-tag' suffix; the
+  # finding is that the dash-leading value is ACCEPTED (not rejected by noarg).
+  [[ "${output##*/}" == *_-tag ]]
+}
+
 #fin

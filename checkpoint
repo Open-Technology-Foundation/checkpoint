@@ -154,7 +154,7 @@ Options:
   -l, --list            List existing checkpoints
   -x, --exclude PATTERN Exclude files/dirs matching pattern
       --no-sudo         Hard-error on unwritable dirs instead of advising sudo
-      --keep NUM        Keep only NUM most recent backups
+  -k, --keep NUM        Keep only NUM most recent backups
       --age DAYS        Keep only backups newer than DAYS
   -p, --prune-only      Only prune backups, no new backup
       --no-lock         Disable lockfile (DANGEROUS)
@@ -270,12 +270,19 @@ check_dir_access() {
   # If directory doesn't exist, check if we can create it
   if [[ ! -d $test_dir ]]; then
     # Check parent directory for write access
-    local -- parent_dir
+    local -- parent_dir up
     parent_dir=${test_dir%/*}
+    # A path with no '/' has no parent component: its parent is the CWD.
+    [[ $parent_dir == "$test_dir" ]] && parent_dir='.'
 
-    # Keep going up until we find an existing directory
-    while [[ ! -d $parent_dir ]] && [[ $parent_dir != "/" ]]; do
-      parent_dir=${parent_dir%/*}
+    # Walk up to the nearest existing ancestor. Self-terminating: a strip that
+    # does not change the value (a bare name) resolves to '.', and an empty
+    # strip (parent of a top-level absolute path) resolves to '/'.
+    while [[ ! -d $parent_dir && $parent_dir != '/' && $parent_dir != '.' ]]; do
+      up=${parent_dir%/*}
+      [[ -z $up ]] && up='/'
+      [[ $up == "$parent_dir" ]] && up='.'
+      parent_dir=$up
     done
 
     # Test if we can write to the parent
@@ -335,10 +342,10 @@ get_default_backup_dir() {
 # Returns: 0 if valid, dies with error if missing argument
 # Example: noarg "--backup-dir" "$@"
 noarg() {
-  if (($# < 2)) || [[ ${2:0:1} == '-' ]]; then
-    die 22 "Option ${1@Q} requires an argument"
-  fi
-  return 0
+  # Presence-only: an option value may legitimately begin with a dash (e.g. an
+  # exclude pattern '-foo' or a suffix '-tag'). A blanket dash-ban would reject
+  # those. The bundled-option splitter routes attached values (-k5) here too.
+  (($# > 1)) || die 22 "Option ${1@Q} requires an argument"
 }
 
 # isodate: Generate timestamp in YYYYMMDD_HHMMSS format for checkpoint names
@@ -675,8 +682,10 @@ _should_skip() {
   local -- pattern
   for pattern in "${SKIP_PATTERNS[@]}"; do
     if [[ $pattern == */* ]]; then
-      # Directory patterns (e.g. /.gudang/): substring match on the full path.
-      [[ $rel_path == *"$pattern"* ]] && return 0
+      # Directory patterns (e.g. /.gudang/, /tmp/): substring match against the
+      # path with a synthetic leading slash, so a top-level 'tmp/' matches the
+      # anchored '/tmp/' pattern while 'contemp/' does not.
+      [[ /$rel_path == *"$pattern"* ]] && return 0
     else
       # Filename globs (e.g. *~, ~*): match as a glob against the basename.
       # Quoting the RHS would make *~ / ~* dead literals (the original bug).
@@ -1001,9 +1010,12 @@ compare_checkpoints() {
           else
             different_files+=1
             vecho "${BOLD}${YELLOW}File differs:${NC} $rel_path"
-            vecho "${BOLD}---------------------------------------------------${NC}"
-            "$diff_tool" "${diff_opts[@]}" "$first_file" "$second_file" ||:
-            echo
+            # Full content diff only on --detailed (mirrors the all-files branch).
+            if ((detailed)); then
+              vecho "${BOLD}---------------------------------------------------${NC}"
+              "$diff_tool" "${diff_opts[@]}" "$first_file" "$second_file" ||:
+              echo
+            fi
           fi
         else
           first_only_files+=1
@@ -1481,14 +1493,22 @@ main() {
                   ;;
        --force-unlock)
                   FORCE_UNLOCK=1 ;;
-    -V|--version) echo "$SCRIPT_NAME $VERSION"; return 0 ;;
-    -h|--help)    show_help; return 0 ;;
+    -V|--version) echo "$SCRIPT_NAME $VERSION"; exit 0 ;;
+    -h|--help)    show_help; exit 0 ;;
     --)           shift
                   [[ -z $SOURCE_DIR ]] || die 1 "Source dir ${SOURCE_DIR@Q} has already been defined!"
                   SOURCE_DIR=${1:-}
                   break ;;
-    # Disaggregate bundled short options; arg-taking opts (-d,-s,-f,-t,-x,-k) must be last
-    -[dsnqvrlftxkpVh]?*)  set -- "${1:0:2}" "-${1:2}" "${@:2}"; continue ;;
+    # Disaggregate bundled short options. If the lead option takes an argument
+    # (-d,-s,-f,-t,-x,-k) the remainder IS that argument (e.g. -k5 -> -k 5);
+    # otherwise it is more bundled flags and gets a leading dash to re-enter
+    # the parser (e.g. -qk5 -> -q -k5).
+    -[dsnqvrlftxkpVh]?*)
+                  case ${1:1:1} in
+                    d|s|f|t|x|k) set -- "${1:0:2}" "${1:2}" "${@:2}" ;;
+                    *)           set -- "${1:0:2}" "-${1:2}" "${@:2}" ;;
+                  esac
+                  continue ;;
     -*)           die 22 "Invalid option ${1@Q}" ;;
     *)            [[ -z $SOURCE_DIR ]] || die 1 "Source dir ${SOURCE_DIR@Q} has already been defined!"
                   SOURCE_DIR=$1
