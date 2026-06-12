@@ -8,7 +8,7 @@
 #        checkpoint --list [-d DIR]
 #        checkpoint --restore [--from ID] [--to DIR]
 #
-# Version: 1.7.8
+# Version: 1.8.0
 # License: GPL-3.0
 
 # Require Bash >= 5.2 before any version-gated feature (shift_verbose, ${var@Q},
@@ -24,7 +24,7 @@ declare -rx PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 declare -x LC_ALL=C
 
 # Core configuration
-declare -r VERSION=1.7.8
+declare -r VERSION=1.8.0
 #shellcheck disable=SC2155
 declare -r SCRIPT_PATH=$(realpath -- "$0")
 declare -r SCRIPT_NAME=${SCRIPT_PATH##*/}
@@ -153,6 +153,7 @@ Options:
   -v, --verbose         Verbose output (default)
   -l, --list            List existing checkpoints
   -x, --exclude PATTERN Exclude files/dirs matching pattern
+      --cross-mounts    Recurse into mounted filesystems (default: stay on one)
       --no-sudo         Hard-error on unwritable dirs instead of advising sudo
   -k, --keep NUM        Keep only NUM most recent backups
       --age DAYS        Keep only backups newer than DAYS

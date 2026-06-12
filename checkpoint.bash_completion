@@ -90,13 +90,13 @@ _checkpoint_completion() {
 
   # All long options
   local long_opts="--backup-dir --suffix --no-hardlink --hardlink --quiet
-    --verbose --list --exclude --no-sudo --version --help
+    --verbose --list --exclude --cross-mounts --no-sudo --version --help
     --keep --age --prune-only
     --no-lock --lock-timeout --force-unlock
     --restore --from --to --dry-run --diff --compare-with --detailed --files"
 
   # All short options
-  local short_opts="-d -s -n -q -v -l -x -r -f -t -p -V -h"
+  local short_opts="-d -s -n -q -v -l -x -r -f -t -k -p -V -h"
 
   # Context-sensitive completion based on previous word
   case "$prev" in
@@ -128,7 +128,7 @@ _checkpoint_completion() {
       ;;
 
     # Numeric values - no completion
-    --keep|--age|--lock-timeout)
+    --keep|-k|--age|--lock-timeout)
       return 0
       ;;
   esac

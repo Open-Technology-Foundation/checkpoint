@@ -1,7 +1,7 @@
 .\" checkpoint.1 - manpage for checkpoint utility
-.\" Generated for checkpoint v1.7.8
+.\" Generated for checkpoint v1.8.0
 .\"
-.TH CHECKPOINT 1 "June 2026" "checkpoint 1.7.8" "User Commands"
+.TH CHECKPOINT 1 "June 2026" "checkpoint 1.8.0" "User Commands"
 .SH NAME
 checkpoint \- create and restore timestamped directory snapshots
 .SH SYNOPSIS
@@ -64,6 +64,12 @@ List existing checkpoints instead of creating a new one.
 \fB\-x\fR, \fB\-\-exclude\fR \fIPATTERN\fR
 Add an exclusion pattern. Can be specified multiple times. Patterns are passed
 to rsync's \fB\-\-exclude\fR option.
+.TP
+\fB\-\-cross\-mounts\fR
+Recurse into mounted filesystems found inside the source. By default a backup
+stays on a single filesystem (rsync \fB\-\-one\-file\-system\fR), so a mount
+point inside the source is not pulled into the snapshot; this flag restores the
+old recurse\-across\-mounts behavior.
 .SS "General Options"
 .TP
 \fB\-\-no\-sudo\fR

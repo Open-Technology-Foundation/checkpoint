@@ -48,6 +48,11 @@ The installer also:
 - Installs the man page (`man checkpoint`)
 - Installs bash completion for tab completion
 
+Install locations can be overridden with `--install-dir`, `--man-dir`, and
+`--completion-dir` (or the matching `INSTALL_DIR` / `MAN_DIR` / `COMPLETION_DIR`
+environment variables). Run `install.sh --help` for the full list; the
+argument-taking flags require a non-piped invocation.
+
 ### Manual Install
 
 ```bash
@@ -214,6 +219,7 @@ The locking mechanism:
 | `-v, --verbose` | Detailed output with progress (default) |
 | `-l, --list` | List existing checkpoints with sizes |
 | `-x, --exclude PATTERN` | Additional exclusion pattern (repeatable) |
+| `--cross-mounts` | Recurse into mounted filesystems (default: stay on one filesystem) |
 | `-V, --version` | Print version and exit |
 | `-h, --help` | Display help |
 
@@ -253,6 +259,11 @@ export CHECKPOINT_BACKUP_DIR=~/my-backups
 # Skip interactive prompts
 export CHECKPOINT_AUTO_CONFIRM=1
 ```
+
+> **Note (v1.8.0):** a restore into a **non-empty** target now *refuses* in a
+> non-interactive context unless `CHECKPOINT_AUTO_CONFIRM=1` is set (or
+> `--dry-run` is used). This is a fail-safe: previously a non-TTY restore would
+> silently overwrite. Scripted restores must set `CHECKPOINT_AUTO_CONFIRM=1`.
 
 ### CI/CD Examples
 
@@ -434,9 +445,39 @@ This project is licensed under the GPL-3.0 License - see the [LICENSE](LICENSE) 
 
 ## Version
 
-Current version: **1.7.8**
+Current version: **1.8.0**
 
 ### Recent Features
+
+#### v1.8.0 - Audit Remediation (58 findings)
+
+**Breaking changes (intentional, fail-safe defaults):**
+- **Restore refuses to overwrite non-interactively (H1)**: a restore into a
+  non-empty target now dies unless `CHECKPOINT_AUTO_CONFIRM=1` is set (or
+  `--dry-run` is used), instead of silently overwriting on a non-TTY stdin.
+  Scripted restores must now opt in with `CHECKPOINT_AUTO_CONFIRM=1`.
+- **Backups stay on one filesystem by default (M2)**: a mount point inside the
+  source is no longer pulled into the snapshot (rsync `--one-file-system`). The
+  new `--cross-mounts` flag restores the old recurse-across-mounts behavior.
+
+**Locking subsystem hardened against TOCTOU races (H2, H3, H4, M5):** atomic
+rename-then-remove reclamation, a grace window for pid-less locks being
+populated, cross-host pid safety (a foreign-host lock is judged by age, not a
+local `kill -0`), and `release_lock` no longer deletes a lock it cannot prove
+it owns.
+
+**Restore and preview correctness (M3, L4, L5):** the `--diff` preview is
+driven by rsync's own filter engine so it always matches what restore
+transfers; an ambiguous `--from` prefix is rejected instead of silently
+resolving to the newest match.
+
+**Option parsing (M1, M4):** bundled short options with attached arguments
+parse correctly (`-k5` → `-k 5`); option values may begin with a dash.
+
+**Installer and tests:** `install.sh` `set -e` discipline repaired (SC2155,
+`inherit_errexit`), a new `--completion-dir` flag, false-coverage tests removed
+(phantom-function and divergent-copy tests), and the whole suite is now
+shellcheck-clean. Suite at 87 tests; `bcscheck` reports 0 core-tier errors.
 
 #### v1.7.8 - Messaging Refactor (BCS0703)
 - **`_msg` redesigned**: the core messaging function now takes the icon as its first argument and owns its stderr redirect, replacing `FUNCNAME` introspection and per-caller `>&2`. Output is byte-identical; this clears the remaining bcscheck recommended-tier finding on the messaging layer
