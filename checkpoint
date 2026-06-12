@@ -103,11 +103,11 @@ _msg() {
   for msg in "$@"; do printf '%s %s\n' "$prefix" "$msg"; done >&2
 }
 vecho()   { ((VERBOSE)) || return 0; _msg '' "$@"; }
-info()    { ((VERBOSE)) || return 0; _msg "${CYAN}◉${NC}" "$@"; }
-success() { ((VERBOSE)) || return 0; _msg "${GREEN}✓${NC}" "$@"; }
+info()    { ((VERBOSE)) || return 0; _msg "$CYAN◉$NC" "$@"; }
+success() { ((VERBOSE)) || return 0; _msg "$GREEN✓$NC" "$@"; }
 # Unconditional output
-warn()    { _msg "${YELLOW}▲${NC}" "$@"; }
-error()   { _msg "${RED}✗${NC}" "$@"; }
+warn()    { _msg "$YELLOW▲$NC" "$@"; }
+error()   { _msg "$RED✗$NC" "$@"; }
 die() { (($# < 2)) || error "${@:2}"; exit "${1:-0}"; }
 
 # Display help and usage information
@@ -505,7 +505,9 @@ acquire_lock() {
       fi
       this_host=${HOSTNAME:-}
       pid_is_local=1
-      [[ -n $lock_host && $lock_host != "$this_host" ]] && pid_is_local=0
+      if [[ -n $lock_host && $lock_host != "$this_host" ]]; then
+        pid_is_local=0
+      fi
 
       # Same-host dead process => stale lock, reclaim it.
       if ((pid_is_local)) && ! kill -0 "$lock_pid" 2>/dev/null; then
@@ -629,8 +631,11 @@ _backup_rsync_opts() {
   local -n _bopts=$1
   # -a archive, -l preserve symlinks as symlinks
   _bopts=(-a -l)
-  # Progress only when verbose AND attached to a terminal.
-  ((VERBOSE)) && [[ -t 1 ]] && _bopts+=(-h --progress)
+  # Progress only when verbose AND attached to a terminal. An if-guard (not an
+  # && chain) so a false test never propagates a non-zero status under errexit.
+  if ((VERBOSE)) && [[ -t 1 ]]; then
+    _bopts+=(-h --progress)
+  fi
   # One-file-system by default: a mount point inside the source (which may be
   # huge, remote, or a pseudo-filesystem) must not be silently sucked into the
   # backup. --cross-mounts opts back into recursing across mounts.
@@ -780,8 +785,8 @@ _detect_diff_tool() {
 # Globals: VERBOSE, BOLD, YELLOW, NC (read)
 _emit_diff_header() {
   if ((VERBOSE)); then
-    vecho "${BOLD}${YELLOW}File differs:${NC} $1"
-    vecho "${BOLD}---------------------------------------------------${NC}"
+    vecho "$BOLD${YELLOW}File differs:$NC $1"
+    vecho "$BOLD---------------------------------------------------$NC"
   else
     printf '=== %s ===\n' "$1"
   fi
@@ -817,11 +822,11 @@ compare_files() {
 
   # Display header information with enhanced formatting
   {
-    vecho "${BOLD}==============================================${NC}"
-    vecho "${BOLD}Comparing current files in:${NC} ${CYAN}$source_dir${NC}"
-    vecho "${BOLD}With checkpoint files in:${NC} ${CYAN}$checkpoint_dir${NC}"
-    vecho "${BOLD}Using diff tool:${NC} ${CYAN}$diff_name${NC}"
-    vecho "${BOLD}==============================================${NC}"
+    vecho "$BOLD==============================================$NC"
+    vecho "${BOLD}Comparing current files in:$NC $CYAN$source_dir$NC"
+    vecho "${BOLD}With checkpoint files in:$NC $CYAN$checkpoint_dir$NC"
+    vecho "${BOLD}Using diff tool:$NC $CYAN$diff_name$NC"
+    vecho "$BOLD==============================================$NC"
   }
 
   # Track statistics
@@ -833,7 +838,7 @@ compare_files() {
 
   # If specific file patterns are provided, compare only those
   if ((${#file_patterns[@]})); then
-    vecho "${BOLD}Comparing specific files/patterns${NC}"
+    vecho "${BOLD}Comparing specific files/patterns$NC"
 
     # Enumerate exactly the files a selective restore would transfer, using
     # rsync's own filter engine with the SAME --include/--exclude arguments the
@@ -842,7 +847,7 @@ compare_files() {
     # of the whole path, so '*.js' wrongly previewed app.json / notes.js.bak.)
     local -a inc_args=('--include=*/')
     for pattern in "${file_patterns[@]}"; do
-      vecho "${BOLD}Comparing pattern:${NC} ${YELLOW}$pattern${NC}"
+      vecho "${BOLD}Comparing pattern:$NC $YELLOW$pattern$NC"
       inc_args+=("--include=$pattern")
     done
 
@@ -868,7 +873,7 @@ compare_files() {
       if [[ -f $source_file ]]; then
         if cmp -s "$source_file" "$checkpoint_file"; then
           identical_files+=1
-          vecho "${GREEN}Identical file:${NC} $rel_path"
+          vecho "${GREEN}Identical file:$NC $rel_path"
         else
           different_files+=1
           _emit_diff_header "$rel_path"
@@ -878,7 +883,7 @@ compare_files() {
       else
         checkpoint_only_files+=1
         if ((VERBOSE)); then
-          vecho "${RED}File exists only in checkpoint:${NC} $rel_path"
+          vecho "${RED}File exists only in checkpoint:$NC $rel_path"
         else
           printf 'only in checkpoint: %s\n' "$rel_path"
         fi
@@ -887,7 +892,7 @@ compare_files() {
     done
   else
     # Compare all files
-    vecho "${BOLD}Comparing all files${NC}"
+    vecho "${BOLD}Comparing all files$NC"
 
     # First find all files in checkpoint and compare with source
     while IFS= read -r checkpoint_file; do
@@ -903,7 +908,7 @@ compare_files() {
         # Both files exist, compare them
         if cmp -s "$source_file" "$checkpoint_file"; then
           identical_files+=1
-          vecho "${GREEN}Identical file:${NC} $rel_path"
+          vecho "${GREEN}Identical file:$NC $rel_path"
         else
           different_files+=1
           _emit_diff_header "$rel_path"
@@ -913,7 +918,7 @@ compare_files() {
       else
         checkpoint_only_files+=1
         if ((VERBOSE)); then
-          vecho "${RED}File exists only in checkpoint:${NC} $rel_path"
+          vecho "${RED}File exists only in checkpoint:$NC $rel_path"
         else
           printf 'only in checkpoint: %s\n' "$rel_path"
         fi
@@ -933,7 +938,7 @@ compare_files() {
 
       if [[ ! -f $checkpoint_file ]]; then
         source_only_files+=1
-        vecho "${GREEN}File exists only in source:${NC} $rel_path"
+        vecho "${GREEN}File exists only in source:$NC $rel_path"
         echo
       fi
     done < <(find "$source_dir" -type f 2>/dev/null | sort)
@@ -941,13 +946,13 @@ compare_files() {
 
   # Display summary statistics
   {
-    vecho "${BOLD}==============================================${NC}"
-    vecho "${BOLD}Comparison Summary:${NC}"
-    vecho "  ${GREEN}Identical files:${NC}        $identical_files"
-    vecho "  ${YELLOW}Files with differences:${NC}  $different_files"
-    vecho "  ${GREEN}Files only in source:${NC}    $source_only_files"
-    vecho "  ${RED}Files only in checkpoint:${NC} $checkpoint_only_files"
-    vecho "${BOLD}==============================================${NC}"
+    vecho "$BOLD==============================================$NC"
+    vecho "${BOLD}Comparison Summary:$NC"
+    vecho "  ${GREEN}Identical files:$NC        $identical_files"
+    vecho "  ${YELLOW}Files with differences:$NC  $different_files"
+    vecho "  ${GREEN}Files only in source:$NC    $source_only_files"
+    vecho "  ${RED}Files only in checkpoint:$NC $checkpoint_only_files"
+    vecho "$BOLD==============================================$NC"
   }
 
   # Viewer, not a predicate: differences are informational, exit stays 0.
@@ -973,12 +978,12 @@ compare_checkpoints() {
 
   # Display header information with enhanced formatting
   {
-    vecho "${BOLD}==============================================${NC}"
-    vecho "${BOLD}Comparing checkpoints:${NC}"
-    vecho "${BOLD}First:${NC}  ${CYAN}${first_checkpoint##*/}${NC}"
-    vecho "${BOLD}Second:${NC} ${CYAN}${second_checkpoint##*/}${NC}"
-    vecho "${BOLD}Using diff tool:${NC} ${CYAN}$diff_name${NC}"
-    vecho "${BOLD}==============================================${NC}"
+    vecho "$BOLD==============================================$NC"
+    vecho "${BOLD}Comparing checkpoints:$NC"
+    vecho "${BOLD}First:$NC  $CYAN${first_checkpoint##*/}$NC"
+    vecho "${BOLD}Second:$NC $CYAN${second_checkpoint##*/}$NC"
+    vecho "${BOLD}Using diff tool:$NC $CYAN$diff_name$NC"
+    vecho "$BOLD==============================================$NC"
   }
 
   # Track statistics
@@ -991,10 +996,10 @@ compare_checkpoints() {
 
   # If specific file patterns are provided, compare only those
   if ((${#file_patterns[@]})); then
-    vecho "${BOLD}Comparing specific files/patterns${NC}"
+    vecho "${BOLD}Comparing specific files/patterns$NC"
 
     for pattern in "${file_patterns[@]}"; do
-      vecho "${BOLD}Comparing pattern:${NC} ${YELLOW}$pattern${NC}"
+      vecho "${BOLD}Comparing pattern:$NC $YELLOW$pattern$NC"
       # Find files matching pattern in first checkpoint
       while IFS= read -r first_file; do
         # Get relative path
@@ -1006,20 +1011,20 @@ compare_checkpoints() {
           # Both files exist, check if they're identical
           if cmp -s "$first_file" "$second_file"; then
             identical_files+=1
-            vecho "${GREEN}Identical file:${NC} $rel_path"
+            vecho "${GREEN}Identical file:$NC $rel_path"
           else
             different_files+=1
-            vecho "${BOLD}${YELLOW}File differs:${NC} $rel_path"
+            vecho "$BOLD${YELLOW}File differs:$NC $rel_path"
             # Full content diff only on --detailed (mirrors the all-files branch).
             if ((detailed)); then
-              vecho "${BOLD}---------------------------------------------------${NC}"
+              vecho "$BOLD---------------------------------------------------$NC"
               "$diff_tool" "${diff_opts[@]}" "$first_file" "$second_file" ||:
               echo
             fi
           fi
         else
           first_only_files+=1
-          vecho "${YELLOW}File exists only in first checkpoint:${NC} $rel_path"
+          vecho "${YELLOW}File exists only in first checkpoint:$NC $rel_path"
           echo
         fi
       done < <(find "$first_checkpoint" -type f -path "*$pattern*" | sort)
@@ -1033,14 +1038,14 @@ compare_checkpoints() {
 
         if [[ ! -f $first_file ]]; then
           second_only_files+=1
-          vecho "${CYAN}File exists only in second checkpoint:${NC} $rel_path"
+          vecho "${CYAN}File exists only in second checkpoint:$NC $rel_path"
           echo
         fi
       done < <(find "$second_checkpoint" -type f -path "*$pattern*" | sort)
     done
   else
     # Compare all files
-    vecho "${BOLD}Comparing all files${NC}"
+    vecho "${BOLD}Comparing all files$NC"
 
     # First find all files in first checkpoint and compare with second
     while IFS= read -r first_file; do
@@ -1056,19 +1061,19 @@ compare_checkpoints() {
         # Both files exist, compare them
         if cmp -s "$first_file" "$second_file"; then
           identical_files+=1
-          vecho "${GREEN}Identical file:${NC} $rel_path"
+          vecho "${GREEN}Identical file:$NC $rel_path"
         else
           different_files+=1
-          vecho "${BOLD}${YELLOW}File differs:${NC} $rel_path"
+          vecho "$BOLD${YELLOW}File differs:$NC $rel_path"
           if ((detailed)); then
-            vecho "${BOLD}---------------------------------------------------${NC}"
+            vecho "$BOLD---------------------------------------------------$NC"
             "$diff_tool" "${diff_opts[@]}" "$first_file" "$second_file" ||:
             echo
           fi
         fi
       else
         first_only_files+=1
-        vecho "${YELLOW}File exists only in first checkpoint:${NC} $rel_path"
+        vecho "${YELLOW}File exists only in first checkpoint:$NC $rel_path"
         echo
       fi
     done < <(find "$first_checkpoint" -type f | sort)
@@ -1085,7 +1090,7 @@ compare_checkpoints() {
 
       if [[ ! -f $first_file ]]; then
         second_only_files+=1
-        vecho "${CYAN}File exists only in second checkpoint:${NC} $rel_path"
+        vecho "${CYAN}File exists only in second checkpoint:$NC $rel_path"
         echo
       fi
     done < <(find "$second_checkpoint" -type f | sort)
@@ -1093,18 +1098,18 @@ compare_checkpoints() {
 
   # Display summary statistics
   {
-    vecho "${BOLD}==============================================${NC}"
-    vecho "${BOLD}Comparison Summary:${NC}"
-    vecho "  ${GREEN}Identical files:${NC}                $identical_files"
-    vecho "  ${YELLOW}Files with differences:${NC}          $different_files"
-    vecho "  ${YELLOW}Files only in first checkpoint:${NC}  $first_only_files"
-    vecho "  ${CYAN}Files only in second checkpoint:${NC} $second_only_files"
-    vecho "${BOLD}==============================================${NC}"
+    vecho "$BOLD==============================================$NC"
+    vecho "${BOLD}Comparison Summary:$NC"
+    vecho "  ${GREEN}Identical files:$NC                $identical_files"
+    vecho "  ${YELLOW}Files with differences:$NC          $different_files"
+    vecho "  ${YELLOW}Files only in first checkpoint:$NC  $first_only_files"
+    vecho "  ${CYAN}Files only in second checkpoint:$NC $second_only_files"
+    vecho "$BOLD==============================================$NC"
   }
 
   # Print a detailed list of all different files if requested
   if ((different_files && detailed)); then
-    vecho "${BOLD}List of all files with differences:${NC}"
+    vecho "${BOLD}List of all files with differences:$NC"
     while IFS= read -r first_file; do
       # Get relative path
       rel_path="${first_file#"$first_checkpoint"/}"
@@ -1115,7 +1120,7 @@ compare_checkpoints() {
       second_file="$second_checkpoint"/"$rel_path"
 
       if [[ -f $second_file ]] && ! cmp -s "$first_file" "$second_file"; then
-        vecho "  ${YELLOW}${rel_path}${NC}"
+        vecho "  $YELLOW$rel_path$NC"
       fi
     done < <(find "$first_checkpoint" -type f 2>/dev/null | sort)
   fi
@@ -1689,7 +1694,7 @@ main() {
         else
           size="${dir_bytes}K"
         fi
-        printf "%-${max_length}s %7s\n" "$cp_name" "$size"
+        printf '%-*s %7s\n' "$max_length" "$cp_name" "$size"
       done
 
       # If no checkpoints found
@@ -1807,10 +1812,10 @@ main() {
   # is never corrupted.
   if [[ -e $fullbackup_dir ]]; then
     local -i collision_seq=1
-    while [[ -e ${fullbackup_dir}-${collision_seq} ]]; do
+    while [[ -e $fullbackup_dir-$collision_seq ]]; do
       collision_seq+=1
     done
-    fullbackup_dir="${fullbackup_dir}-${collision_seq}"
+    fullbackup_dir="$fullbackup_dir-$collision_seq"
   fi
 
   # All operations successful - atomically rename temp directory to final name.
