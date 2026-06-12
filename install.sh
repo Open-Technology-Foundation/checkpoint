@@ -12,6 +12,10 @@
 #   REPO_URL       - Repository URL for downloads
 #   BRANCH         - Git branch to download from (default: main)
 
+# Require Bash >= 4.4 for inherit_errexit before enabling any version-gated shopt.
+(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )) \
+  || { >&2 echo "${0##*/}: requires Bash >= 4.4 (have ${BASH_VERSION:-unknown})"; exit 2; }
+
 set -euo pipefail
 shopt -s inherit_errexit shift_verbose extglob nullglob
 
@@ -39,8 +43,19 @@ die() { error "$*"; exit 1; }
 
 # Download scratch directory; removed on any exit (success, failure, signal).
 temp_dir=''
-cleanup() { [[ -n ${temp_dir:-} ]] && rm -rf "$temp_dir"; return 0; }
-trap cleanup EXIT
+cleanup() {
+  local -i rc=${1:-$?}
+  trap - SIGINT SIGTERM EXIT          # disarm to avoid re-entry
+  if [[ -n ${temp_dir:-} ]]; then
+    rm -rf "$temp_dir"
+  fi
+  exit "$rc"
+}
+trap 'cleanup $?' SIGINT SIGTERM EXIT
+
+# need_arg: die unless an arg-taking option actually has its argument
+# Args: "$@" from the option site (option name is $1, its value would be $2)
+need_arg() { (($# >= 2)) || die "Option ${1} requires an argument"; }
 
 # =============================================================================
 # HELPER FUNCTIONS
@@ -80,6 +95,7 @@ install_dependencies() {
 
   # Check for required commands
   local missing_deps=()
+  local cmd
 
   # Core dependencies
   for cmd in rsync find stat; do
@@ -103,8 +119,8 @@ install_dependencies() {
       debian)
         info "Installing dependencies using apt-get..."
         if check_root; then
-          apt-get update -qq
-          apt-get install -y rsync findutils coreutils
+          apt-get update -qq || die "apt-get update failed"
+          apt-get install -y rsync findutils coreutils || die "apt-get install failed"
         else
           die "Please run with sudo to install dependencies"
         fi
@@ -113,9 +129,9 @@ install_dependencies() {
         info "Installing dependencies using yum/dnf..."
         if check_root; then
           if command -v dnf >/dev/null 2>&1; then
-            dnf install -y rsync findutils coreutils
+            dnf install -y rsync findutils coreutils || die "dnf install failed"
           else
-            yum install -y rsync findutils coreutils
+            yum install -y rsync findutils coreutils || die "yum install failed"
           fi
         else
           die "Please run with sudo to install dependencies"
@@ -124,7 +140,7 @@ install_dependencies() {
       arch)
         info "Installing dependencies using pacman..."
         if check_root; then
-          pacman -Sy --noconfirm rsync findutils coreutils
+          pacman -Sy --noconfirm rsync findutils coreutils || die "pacman install failed"
         else
           die "Please run with sudo to install dependencies"
         fi
@@ -132,7 +148,7 @@ install_dependencies() {
       alpine)
         info "Installing dependencies using apk..."
         if check_root; then
-          apk add --no-cache rsync findutils coreutils
+          apk add --no-cache rsync findutils coreutils || die "apk add failed"
         else
           die "Please run with sudo to install dependencies"
         fi
@@ -140,7 +156,7 @@ install_dependencies() {
       macos)
         if command -v brew >/dev/null 2>&1; then
           info "Installing dependencies using Homebrew..."
-          brew install rsync findutils coreutils
+          brew install rsync findutils coreutils || die "brew install failed"
         else
           warn "Homebrew not found. Please install dependencies manually:"
           warn "  brew install rsync findutils coreutils hardlink"
@@ -217,14 +233,14 @@ install_manpage() {
   # Install man page
   if check_root || [[ -w "$MAN_DIR" ]]; then
     info "Installing man page to $MAN_DIR..."
-    mkdir -p "$MAN_DIR"
-    cp "$manpage" "$MAN_DIR/checkpoint.1"
+    mkdir -p "$MAN_DIR" || die "Failed to create man directory ${MAN_DIR}"
+    cp "$manpage" "$MAN_DIR/checkpoint.1" || die "Failed to install man page to ${MAN_DIR}"
 
     # Update man database if available
     if command -v mandb >/dev/null 2>&1; then
-      mandb -q || true
+      mandb -q ||:
     elif command -v makewhatis >/dev/null 2>&1; then
-      makewhatis "$MAN_DIR" || true
+      makewhatis "$MAN_DIR" ||:
     fi
   else
     warn "Cannot install man page to $MAN_DIR (no write permission)"
@@ -250,11 +266,11 @@ install_checkpoint() {
     fi
 
     info "Installing checkpoint to $INSTALL_DIR..."
-    cp "$checkpoint_path" "$INSTALL_DIR/checkpoint"
-    chmod +x "$INSTALL_DIR/checkpoint"
+    cp "$checkpoint_path" "$INSTALL_DIR/checkpoint" || die "Failed to copy checkpoint to ${INSTALL_DIR}"
+    chmod +x "$INSTALL_DIR/checkpoint" || die "Failed to set execute bit on ${INSTALL_DIR}/checkpoint"
     
     # Create symlink for shorter command
-    ln -sf "$INSTALL_DIR/checkpoint" "$INSTALL_DIR/chkpoint" || true
+    ln -sf "$INSTALL_DIR/checkpoint" "$INSTALL_DIR/chkpoint" ||:
   else
     die "Cannot install to $INSTALL_DIR. Please run with sudo or set INSTALL_DIR to a writable location"
   fi
@@ -276,11 +292,11 @@ install_completion() {
   # Install completion file
   if check_root || [[ -w "$COMPLETION_DIR" ]]; then
     info "Installing bash completion to $COMPLETION_DIR..."
-    mkdir -p "$COMPLETION_DIR"
-    cp "$completion" "$COMPLETION_DIR/checkpoint"
+    mkdir -p "$COMPLETION_DIR" || die "Failed to create completion directory ${COMPLETION_DIR}"
+    cp "$completion" "$COMPLETION_DIR/checkpoint" || die "Failed to install bash completion to ${COMPLETION_DIR}"
 
     # Create symlink for chkpoint alias
-    ln -sf "$COMPLETION_DIR/checkpoint" "$COMPLETION_DIR/chkpoint" 2>/dev/null || true
+    ln -sf "$COMPLETION_DIR/checkpoint" "$COMPLETION_DIR/chkpoint" 2>/dev/null ||:
   else
     warn "Cannot install bash completion to $COMPLETION_DIR (no write permission)"
     warn "To install manually: sudo cp $completion $COMPLETION_DIR/checkpoint"
@@ -294,7 +310,10 @@ verify_installation() {
   # Check if checkpoint is in PATH
   if command -v checkpoint >/dev/null 2>&1; then
     local installed_version
-    installed_version=$(checkpoint --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+    # Tolerate a version-format change: a non-matching grep must not abort the
+    # verification step under pipefail.
+    installed_version=$(checkpoint --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1) \
+      || installed_version='unknown'
     info "Checkpoint $installed_version successfully installed!"
     info "Location: $(command -v checkpoint)"
     
@@ -313,11 +332,14 @@ verify_installation() {
 
 # Main installation flow
 main() {
-  echo "==================================="
-  echo "Checkpoint Installation Script"
-  echo "==================================="
-  echo
-  
+  # Banner is status, not data => stderr.
+  {
+    echo "==================================="
+    echo "Checkpoint Installation Script"
+    echo "==================================="
+    echo
+  } >&2
+
   # Check for help
   if [[ ${1:-} == '--help' || ${1:-} == '-h' ]]; then
     cat << EOF
@@ -355,34 +377,18 @@ EOF
     exit 0
   fi
 
-  # Parse arguments
-  while (( $# )); do
-    case "$1" in
-      --install-dir)
-        INSTALL_DIR="$2"
-        shift 2
-        ;;
-      --man-dir)
-        MAN_DIR="$2"
-        shift 2
-        ;;
-      --completion-dir)
-        COMPLETION_DIR="$2"
-        shift 2
-        ;;
-      --skip-deps)
-        SKIP_DEPS=1
-        shift
-        ;;
-      --branch)
-        BRANCH="$2"
-        shift 2
-        ;;
-      *)
-        die "Unknown option: $1"
-        ;;
-    esac
-  done
+  # Parse arguments. Canonical form: arms shift only an option's *value*; the
+  # trailing shift consumes the option token itself.
+  while (($#)); do case $1 in
+    --install-dir)    need_arg "$@"; INSTALL_DIR=$2; shift ;;
+    --man-dir)        need_arg "$@"; MAN_DIR=$2; shift ;;
+    --completion-dir) need_arg "$@"; COMPLETION_DIR=$2; shift ;;
+    --branch)         need_arg "$@"; BRANCH=$2; shift ;;
+    --skip-deps)      SKIP_DEPS=1 ;;
+    --)               shift; break ;;
+    -*)               die "Unknown option: $1" ;;
+    *)                die "Unexpected argument: $1" ;;
+  esac; shift; done
 
   # Install dependencies
   if (( ${SKIP_DEPS:-0} == 0 )); then
