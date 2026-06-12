@@ -10,6 +10,7 @@
 # Requires: bats (https://github.com/bats-core/bats-core)
 
 set -euo pipefail
+shopt -s inherit_errexit shift_verbose extglob nullglob
 
 # Verify BATS is installed
 if ! command -v bats >/dev/null 2>&1; then

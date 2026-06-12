@@ -13,6 +13,7 @@
 #   BRANCH         - Git branch to download from (default: main)
 
 set -euo pipefail
+shopt -s inherit_errexit shift_verbose extglob nullglob
 
 # =============================================================================
 # CONFIGURATION
@@ -36,6 +37,11 @@ warn() { echo -e "${YELLOW}[WARN]${NC} $*" >&2; }
 error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 die() { error "$*"; exit 1; }
 
+# Download scratch directory; removed on any exit (success, failure, signal).
+temp_dir=''
+cleanup() { [[ -n ${temp_dir:-} ]] && rm -rf "$temp_dir"; return 0; }
+trap cleanup EXIT
+
 # =============================================================================
 # HELPER FUNCTIONS
 # =============================================================================
@@ -43,13 +49,13 @@ die() { error "$*"; exit 1; }
 # detect_os: Identify the operating system for package manager selection
 detect_os() {
   if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    if [ -f /etc/debian_version ]; then
+    if [[ -f /etc/debian_version ]]; then
       echo "debian"
-    elif [ -f /etc/redhat-release ]; then
+    elif [[ -f /etc/redhat-release ]]; then
       echo "redhat"
-    elif [ -f /etc/arch-release ]; then
+    elif [[ -f /etc/arch-release ]]; then
       echo "arch"
-    elif [ -f /etc/alpine-release ]; then
+    elif [[ -f /etc/alpine-release ]]; then
       echo "alpine"
     else
       echo "linux"
@@ -63,46 +69,42 @@ detect_os() {
 
 # Check if running as root
 check_root() {
-  if [ "$EUID" -eq 0 ]; then
-    return 0
-  else
-    return 1
-  fi
+  (( EUID == 0 ))
 }
 
 # Install dependencies based on OS
 install_dependencies() {
-  local os=$(detect_os)
+  local os
+  os=$(detect_os)
   info "Detected OS: $os"
-  
+
   # Check for required commands
   local missing_deps=()
-  
+
   # Core dependencies
   for cmd in rsync find stat; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
       missing_deps+=("$cmd")
     fi
   done
-  
+
   # Optional but recommended
   local optional_deps=()
   if ! command -v hardlink >/dev/null 2>&1; then
     optional_deps+=("hardlink")
   fi
-  
-  if [ ${#missing_deps[@]} -eq 0 ]; then
+
+  if (( ${#missing_deps[@]} == 0 )); then
     info "All required dependencies are already installed"
   else
     warn "Missing required dependencies: ${missing_deps[*]}"
-    
+
     case "$os" in
       debian)
         info "Installing dependencies using apt-get..."
         if check_root; then
           apt-get update -qq
           apt-get install -y rsync findutils coreutils
-          [ ${#optional_deps[@]} -gt 0 ] && apt-get install -y hardlink || true
         else
           die "Please run with sudo to install dependencies"
         fi
@@ -112,10 +114,8 @@ install_dependencies() {
         if check_root; then
           if command -v dnf >/dev/null 2>&1; then
             dnf install -y rsync findutils coreutils
-            [ ${#optional_deps[@]} -gt 0 ] && dnf install -y hardlink || true
           else
             yum install -y rsync findutils coreutils
-            [ ${#optional_deps[@]} -gt 0 ] && yum install -y hardlink || true
           fi
         else
           die "Please run with sudo to install dependencies"
@@ -125,7 +125,6 @@ install_dependencies() {
         info "Installing dependencies using pacman..."
         if check_root; then
           pacman -Sy --noconfirm rsync findutils coreutils
-          [ ${#optional_deps[@]} -gt 0 ] && pacman -S --noconfirm hardlink || true
         else
           die "Please run with sudo to install dependencies"
         fi
@@ -134,7 +133,6 @@ install_dependencies() {
         info "Installing dependencies using apk..."
         if check_root; then
           apk add --no-cache rsync findutils coreutils
-          [ ${#optional_deps[@]} -gt 0 ] && apk add --no-cache hardlink || true
         else
           die "Please run with sudo to install dependencies"
         fi
@@ -143,7 +141,6 @@ install_dependencies() {
         if command -v brew >/dev/null 2>&1; then
           info "Installing dependencies using Homebrew..."
           brew install rsync findutils coreutils
-          [ ${#optional_deps[@]} -gt 0 ] && brew install hardlink || true
         else
           warn "Homebrew not found. Please install dependencies manually:"
           warn "  brew install rsync findutils coreutils hardlink"
@@ -156,9 +153,10 @@ install_dependencies() {
         ;;
     esac
   fi
-  
-  # Install optional dependencies notice
-  if [ ${#optional_deps[@]} -gt 0 ]; then
+
+  # Optional dependencies are not auto-installed (hardlink is the only one and
+  # checkpoint degrades gracefully without it); just advise the user.
+  if (( ${#optional_deps[@]} > 0 )); then
     warn "Optional dependencies not found: ${optional_deps[*]}"
     warn "Checkpoint will work without them but with reduced functionality"
   fi
@@ -239,18 +237,18 @@ install_checkpoint() {
   local checkpoint_path="$1"
   
   # Check if we can write to install directory
-  if check_root || [ -w "$INSTALL_DIR" ]; then
+  if check_root || [[ -w "$INSTALL_DIR" ]]; then
     # Remove any existing checkpoint files/symlinks
-    if [ -e "$INSTALL_DIR/checkpoint" ] || [ -L "$INSTALL_DIR/checkpoint" ]; then
+    if [[ -e "$INSTALL_DIR/checkpoint" || -L "$INSTALL_DIR/checkpoint" ]]; then
       info "Removing existing checkpoint at $INSTALL_DIR/checkpoint..."
       rm -f "$INSTALL_DIR/checkpoint"
     fi
-    
-    if [ -e "$INSTALL_DIR/chkpoint" ] || [ -L "$INSTALL_DIR/chkpoint" ]; then
+
+    if [[ -e "$INSTALL_DIR/chkpoint" || -L "$INSTALL_DIR/chkpoint" ]]; then
       info "Removing existing chkpoint symlink at $INSTALL_DIR/chkpoint..."
       rm -f "$INSTALL_DIR/chkpoint"
     fi
-    
+
     info "Installing checkpoint to $INSTALL_DIR..."
     cp "$checkpoint_path" "$INSTALL_DIR/checkpoint"
     chmod +x "$INSTALL_DIR/checkpoint"
@@ -295,7 +293,8 @@ verify_installation() {
   
   # Check if checkpoint is in PATH
   if command -v checkpoint >/dev/null 2>&1; then
-    local installed_version=$(checkpoint --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+    local installed_version
+    installed_version=$(checkpoint --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
     info "Checkpoint $installed_version successfully installed!"
     info "Location: $(command -v checkpoint)"
     
@@ -320,16 +319,21 @@ main() {
   echo
   
   # Check for help
-  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+  if [[ ${1:-} == '--help' || ${1:-} == '-h' ]]; then
     cat << EOF
 Usage: $0 [OPTIONS]
 
 OPTIONS:
-  -h, --help           Show this help message
-  --install-dir DIR    Set installation directory (default: $INSTALL_DIR)
-  --man-dir DIR        Set man page directory (default: $MAN_DIR)
-  --skip-deps          Skip dependency installation
-  --branch BRANCH      Install from specific git branch (default: $BRANCH)
+  -h, --help            Show this help message
+  --install-dir DIR     Set installation directory (default: $INSTALL_DIR)
+  --man-dir DIR         Set man page directory (default: $MAN_DIR)
+  --completion-dir DIR  Set bash-completion directory (default: $COMPLETION_DIR)
+  --skip-deps           Skip dependency installation
+  --branch BRANCH       Install from specific git branch (default: $BRANCH)
+
+Note: the --install-dir/--man-dir/--completion-dir flags take an argument and
+so require a non-piped invocation (run \`ENV=val ... | bash\` to set those over
+a piped install, or download the script and run it directly with the flags).
 
 ENVIRONMENT VARIABLES:
   INSTALL_DIR          Installation directory for checkpoint script
@@ -341,18 +345,18 @@ ENVIRONMENT VARIABLES:
 EXAMPLES:
   # Standard installation
   curl -fsSL https://example.com/install.sh | bash
-  
+
   # Install to custom location
   curl -fsSL https://example.com/install.sh | INSTALL_DIR=~/.local/bin bash
-  
+
   # Install without sudo (to user directory)
   curl -fsSL https://example.com/install.sh | INSTALL_DIR=~/.local/bin MAN_DIR=~/.local/share/man/man1 bash
 EOF
     exit 0
   fi
-  
+
   # Parse arguments
-  while [ $# -gt 0 ]; do
+  while (( $# )); do
     case "$1" in
       --install-dir)
         INSTALL_DIR="$2"
@@ -360,6 +364,10 @@ EOF
         ;;
       --man-dir)
         MAN_DIR="$2"
+        shift 2
+        ;;
+      --completion-dir)
+        COMPLETION_DIR="$2"
         shift 2
         ;;
       --skip-deps)
@@ -375,16 +383,19 @@ EOF
         ;;
     esac
   done
-  
+
   # Install dependencies
-  if [ "${SKIP_DEPS:-0}" -eq 0 ]; then
+  if (( ${SKIP_DEPS:-0} == 0 )); then
     install_dependencies
   else
     info "Skipping dependency installation"
   fi
-  
-  # Download checkpoint
-  local temp_dir=$(download_checkpoint)
+
+  # Download checkpoint. temp_dir is the script-scope cleanup target (the EXIT
+  # trap removes it). The assignment must not be masked by 'local' (SC2155),
+  # so a download failure actually aborts the install.
+  temp_dir=$(download_checkpoint) || die "Failed to download checkpoint"
+  [[ -n $temp_dir && -d $temp_dir ]] || die "Download did not produce a temp directory"
   local checkpoint_path="$temp_dir/checkpoint"
   
   # Install checkpoint

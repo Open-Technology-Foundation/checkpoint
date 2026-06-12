@@ -7,6 +7,7 @@
 # Exit code: 0 if all tests pass, 1 if any fail.
 
 set -euo pipefail
+shopt -s inherit_errexit shift_verbose extglob nullglob
 
 # Terminal colors
 RED='\033[0;31m'
