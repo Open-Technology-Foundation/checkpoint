@@ -186,7 +186,9 @@ count_backups() {
 # rm -rf'd the directory and returned 0.
 @test "HIGH#8: release_lock with no pid file returns 1 and leaves the dir intact" {
   eval "$(awk '/^release_lock\(\) \{$/,/^}$/' "$CHECKPOINT")"
+  # shellcheck disable=SC2329  # invoked indirectly by the eval'd release_lock
   _validate_lock_path() { :; }
+  # shellcheck disable=SC2329
   info() { :; }
 
   local -- lockdir="$TEST_BACKUP_DIR/.checkpoint.lock"
@@ -214,9 +216,8 @@ count_backups() {
 
   local -- lockdir="$TEST_BACKUP_DIR/.checkpoint.lock"
   local -- graced="$TEST_TEMP_DIR/graced"
-  local -i LOCK_TIMEOUT=1
-  local -i FORCE_UNLOCK=0
-  local -i LOCK_GRACE_PERIOD=5
+  # shellcheck disable=SC2034  # consumed by the eval'd acquire_lock
+  local -i LOCK_TIMEOUT=1 FORCE_UNLOCK=0 LOCK_GRACE_PERIOD=5
 
   mkdir -p "$lockdir"   # pid-less: a peer just mkdir'd, not yet populated
 

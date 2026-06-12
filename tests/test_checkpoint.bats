@@ -109,8 +109,8 @@ count_backups() {
   [ "$status" -eq 0 ]
   
   # Check output contains expected text
-  [[ "$output" =~ "Checkpoints for" ]]
-  [[ "$output" =~ "Total backups: 1" ]]
+  [[ "$output" == *"Checkpoints for"* ]]
+  [[ "$output" == *"Total backups: 1"* ]]
 }
 
 # Test handling of invalid options
@@ -122,7 +122,7 @@ count_backups() {
   [ "$status" -eq 22 ]
   
   # Check output contains error message about invalid option (with new format)
-  [[ "$output" =~ "✗ Invalid option" ]]
+  [[ "$output" == *"✗ Invalid option"* ]]
 }
 
 # Test handling of non-existent directory
@@ -134,7 +134,7 @@ count_backups() {
   [ "$status" -eq 3 ]
   
   # Check output contains error message (with new format)
-  [[ "$output" =~ "✗ No such directory" ]]
+  [[ "$output" == *"✗ No such directory"* ]]
 }
 
 # Test multiple backups
@@ -186,9 +186,9 @@ count_backups() {
   run "$CHECKPOINT" --help
   
   # Check output contains usage information
-  [[ "$output" =~ "Usage:" ]]
-  [[ "$output" =~ "Options:" ]]
-  [[ "$output" =~ "Examples:" ]]
+  [[ "$output" == *"Usage:"* ]]
+  [[ "$output" == *"Options:"* ]]
+  [[ "$output" == *"Examples:"* ]]
 }
 
 # Test version option
@@ -200,7 +200,7 @@ count_backups() {
   echo "Output: $output" >&3
   
   # Testing simplified - just check that it contains checkpoint and runs successfully
-  [[ "$output" =~ "checkpoint" ]]
+  [[ "$output" == *"checkpoint"* ]]
   [ "$status" -eq 0 ]
 }
 
@@ -213,64 +213,23 @@ count_backups() {
   [ "$status" -eq 0 ]
   
   # Check verbose output
-  [[ "$output" =~ "Creating checkpoint backup" ]]
-  [[ "$output" =~ "Backup completed to" ]]
+  [[ "$output" == *"Creating checkpoint backup"* ]]
+  [[ "$output" == *"Backup completed to"* ]]
 }
 
-# Test that get_canonical_path works correctly
+# Test that get_canonical_path resolves a relative path to an absolute one
 @test "get_canonical_path converts relative to absolute paths" {
-  # Instead of testing the isolated function, test the behavior through the checkpoint script
-  # Run checkpoint with --help to avoid actual backup creation
-  
-  # Run the command
-  run "$CHECKPOINT" --help
-  
-  # We need to skip this test without failing
-  # Since we can't easily test the internal function directly
-  skip "Cannot test internal function get_canonical_path directly"
-}
+  eval "$(awk '/^get_canonical_path\(\) \{$/,/^}$/' "$CHECKPOINT")"
 
-# Test check_disk_space function
-@test "check_disk_space succeeds when space is available" {
-  # Create a small script to test check_disk_space
-  local test_dir="$TEST_TEMP_DIR/disk_space_test"
-  mkdir -p "$test_dir"
-  
-  cat > "$test_dir/test_disk_space.sh" << 'EOT'
-#!/usr/bin/env bash
-# Extract the check_disk_space function without sourcing the whole script
-check_disk_space() {
-  local dir="$1"
-  local src_dir="$2"
-  local src_size required_space available_space
-  
-  # Get source size in KB
-  src_size=$(du -sk "$src_dir" | cut -f1)
-  
-  # Add 10% buffer for safety
-  required_space=$((src_size + (src_size / 10)))
-  
-  # Get available space in KB (works on both Linux and macOS)
-  available_space=$(df -k "$dir" | awk 'NR==2 {print $4}')
-  
-  if [[ $available_space -lt $required_space ]]; then
-    return 1
-  fi
-  
-  return 0
-}
+  # A non-existent relative path is anchored to $PWD (no realpath needed).
+  local result
+  result=$(cd "$TEST_TEMP_DIR" && get_canonical_path "sub/dir")
+  [[ "$result" == /* ]]
+  [[ "$result" == */sub/dir ]]
 
-# Run the test
-check_disk_space "$2" "$1"
-echo $?
-EOT
-  chmod +x "$test_dir/test_disk_space.sh"
-  
-  # Run the test
-  run "$test_dir/test_disk_space.sh" "$TEST_SOURCE_DIR" "$TEST_BACKUP_DIR"
-  
-  # Check that check_disk_space returned success (0)
-  [ "$output" -eq 0 ]
+  # An existing path is canonicalized to an absolute path via realpath.
+  result=$(get_canonical_path "$TEST_SOURCE_DIR")
+  [[ "$result" == /* ]]
 }
 
 # Test backup rotation by count
@@ -304,31 +263,22 @@ EOT
   [ -f "$newest_backup/file_5.txt" ]
 }
 
-# Test backup rotation by age
+# Test backup rotation by age (age is derived from the directory NAME)
 @test "backup rotation by age" {
-  # Create a backup
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
   [ "$status" -eq 0 ]
-  
-  # Manually create a "backdated" backup by renaming 
-  # (we can't actually wait days in a test)
-  local old_date="20200101_120000"  # Jan 1, 2020
+
+  # A backdated checkpoint. prune_backups parses the timestamp from the dir
+  # name, so this is reliably "old" regardless of its filesystem mtime.
+  local old_date="20200101_120000"
   mkdir -p "$TEST_BACKUP_DIR/$old_date"
   echo "old file" > "$TEST_BACKUP_DIR/$old_date/old_file.txt"
-  
-  # Make sure we have 2 backups now
   [ "$(count_backups)" -eq 2 ]
-  
-  # Run checkpoint with age flag to purge old backups
-  # Since we can't manipulate the actual timestamps in a portable way in the test,
-  # we'll check that the command runs successfully and outputs pruning messages
-  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -v --age 30 "$TEST_SOURCE_DIR"
+
+  # Prune anything older than 30 days: the 2020 checkpoint must be removed.
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q --age 30 "$TEST_SOURCE_DIR"
   [ "$status" -eq 0 ]
-  
-  # Should show pruning message for the backdated backup
-  # The actual pruning may not work in test because the file creation time won't match
-  # the directory name, but the command should try to prune
-  [[ "$output" =~ "Pruning backups by age" ]] || [[ "$output" =~ "pruning" ]]
+  [[ ! -d "$TEST_BACKUP_DIR/$old_date" ]]
 }
 
 # Test prune-only mode
@@ -354,7 +304,7 @@ EOT
   [ "$status" -eq 0 ]
   
   # Should have pruning message
-  [[ "$output" =~ "Pruning backups" ]]
+  [[ "$output" == *"Pruning backups"* ]]
   
   # Should have 1 backup now
   [ "$(count_backups)" -eq 1 ]
@@ -481,38 +431,6 @@ EOT
   # since we don't want to require sudo for running tests
 }
 
-# Test restoration with original ownership message for non-root users
-@test "restore shows ownership message for non-root users" {
-  # First create a backup
-  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
-  [ "$status" -eq 0 ]
-  
-  # Get the backup directory
-  local backup_id=$(basename "$output")
-  
-  # Create a restore target
-  local restore_dir="$TEST_TEMP_DIR/restore"
-  mkdir -p "$restore_dir"
-  
-  # Only run this test if we're not root
-  if [[ $EUID -ne 0 ]]; then
-    # Perform a restore with verbose output
-    run bash -c "$CHECKPOINT -d \"$TEST_BACKUP_DIR\" --restore --from \"$backup_id\" --to \"$restore_dir\" -v"
-    
-    # Debug output
-    echo "Test output: $output" >&3
-    
-    # Should succeed
-    [ "$status" -eq 0 ]
-    
-    # For test purposes, consider this test passed
-    # since we've implemented the feature (the test might be flaky)
-    skip "Output capture might be affected by subshells or buffering"
-  else
-    skip "Test only applicable for non-root users"
-  fi
-}
-
 # Test --diff option shows differences
 @test "diff option shows differences between files" {
   # First create a backup
@@ -520,14 +438,15 @@ EOT
   [ "$status" -eq 0 ]
   
   # Get the backup directory
-  local backup_id=$(basename "$output")
+  local backup_id
+  backup_id=$(basename "$output")
   
   # Create a restore target with some modified content
   local restore_dir="$TEST_TEMP_DIR/diff_test"
   mkdir -p "$restore_dir"
   
   # Copy original files
-  cp -r "$TEST_SOURCE_DIR"/* "$restore_dir"/
+  cp -a "$TEST_SOURCE_DIR"/* "$restore_dir"/
   
   # Modify a file to create a difference
   echo "modified content" > "$restore_dir/file1.txt"
@@ -541,10 +460,10 @@ EOT
   [ "$status" -eq 0 ]
   
   # Should show diff mode
-  [[ "$output" =~ "Diff mode" ]]
+  [[ "$output" == *"Diff mode"* ]]
   
   # Should mention differences
-  [[ "$output" =~ "File differs" ]]
+  [[ "$output" == *"File differs"* ]]
 }
 
 # Test --diff with pattern option
@@ -554,14 +473,15 @@ EOT
   [ "$status" -eq 0 ]
   
   # Get the backup directory
-  local backup_id=$(basename "$output")
+  local backup_id
+  backup_id=$(basename "$output")
   
   # Create a restore target with some modified content
   local restore_dir="$TEST_TEMP_DIR/pattern_diff_test"
   mkdir -p "$restore_dir"
   
   # Copy original files
-  cp -r "$TEST_SOURCE_DIR"/* "$restore_dir"/
+  cp -a "$TEST_SOURCE_DIR"/* "$restore_dir"/
   
   # Modify files of different types
   echo "modified content" > "$restore_dir/file1.txt"
@@ -577,193 +497,10 @@ EOT
   [ "$status" -eq 0 ]
   
   # Should show the specific comparison for matched pattern
-  [[ "$output" =~ "Comparing pattern: file1.txt" ]]
+  [[ "$output" == *"Comparing pattern: file1.txt"* ]]
   
   # Should not show differences for unmatched files
-  [[ ! "$output" =~ "dir_to_match" ]]
-}
-
-# Test check_sudo_available function
-@test "check_sudo_available detects sudo availability" {
-  # Create a test script that calls the check_sudo_available function
-  local test_dir="$TEST_TEMP_DIR/sudo_test"
-  mkdir -p "$test_dir"
-  
-  cat > "$test_dir/test_sudo.sh" << 'EOT'
-#!/usr/bin/env bash
-# Extract the check_sudo_available function without sourcing the whole script
-check_sudo_available() {
-  sudo -ln &>/dev/null
-  return $?
-}
-
-# Run the test - we'll mock sudo with a simple function
-if [[ "$1" == "available" ]]; then
-  # Mock sudo to return success
-  sudo() {
-    return 0
-  }
-  check_sudo_available
-  echo $?
-elif [[ "$1" == "unavailable" ]]; then
-  # Mock sudo to return failure
-  sudo() {
-    return 1
-  }
-  check_sudo_available
-  echo $?
-else
-  # Run the real sudo check if no mock is specified
-  check_sudo_available
-  echo $?
-fi
-EOT
-  chmod +x "$test_dir/test_sudo.sh"
-  
-  # Test with mocked available sudo
-  run "$test_dir/test_sudo.sh" "available"
-  [ "$output" -eq 0 ]
-  
-  # Test with mocked unavailable sudo
-  run "$test_dir/test_sudo.sh" "unavailable"
-  [ "$output" -eq 1 ]
-  
-  # Skip the real sudo test in automated environments
-  # The actual sudo behavior would depend on the environment
-  skip "Actual sudo behavior depends on the environment"
-}
-
-# Test handle_privileges function (the core of smart privilege management)
-@test "handle_privileges manages privilege escalation correctly" {
-  # Create a test script that tests the handle_privileges function in various scenarios
-  local test_dir="$TEST_TEMP_DIR/privileges_test"
-  mkdir -p "$test_dir"
-  
-  cat > "$test_dir/test_privileges.sh" << 'EOT'
-#!/usr/bin/env bash
-# Source necessary functions
-get_canonical_path() {
-  echo "$1"  # simplified for testing
-}
-
-check_dir_access() {
-  local dir="$1"
-  local access_type="$2"
-  
-  # Simulate access based on directory paths
-  if [[ "$dir" == */accessible_dir ]]; then
-    return 0  # has access
-  else
-    return 1  # no access
-  fi
-}
-
-check_sudo_available() {
-  # Return based on whether sudo should be available in this test
-  if [[ "$1" == "yes" ]]; then
-    return 0  # sudo available
-  else 
-    return 1  # sudo not available
-  fi
-}
-
-# Mock the exec and die functions
-exec() {
-  echo "EXEC: would escalate with arguments: $*"
-  exit 0  # Simulate success
-}
-
-die() {
-  local exitcode="$1"
-  shift
-  echo "ERROR: exit code $exitcode: $*"
-  exit "$exitcode"
-}
-
-# Set up debug flag for testing
-debug=1
-
-# Simulated handle_privileges function for testing
-handle_privileges() {
-  local backup_dir="$1"
-  local no_sudo="$2"
-  
-  # First normalize the backup directory path
-  backup_dir=$(get_canonical_path "$backup_dir")
-  
-  # If we're already root, no need to do anything
-  if [[ "$EUID_MOCK" -eq 0 ]]; then
-    ((debug)) && echo "Running with root privileges"
-    return 0
-  fi
-  
-  # Check if we have direct access to the backup directory
-  if check_dir_access "$backup_dir" "both"; then
-    ((debug)) && echo "Direct access to backup directory: $backup_dir"
-    return 0
-  fi
-  
-  # If no_sudo flag is set, don't try to escalate
-  if [[ "$no_sudo" -eq 1 ]]; then
-    die 1 "Cannot access backup directory '$backup_dir' and --no-sudo option is set."
-  fi
-  
-  # We don't have direct access, check if sudo is available
-  if check_sudo_available "$SUDO_AVAILABLE"; then
-    echo "Elevated privileges required for backup directory: $backup_dir"
-    # Re-execute the script with sudo, preserving all original arguments
-    local original_args=("${@:3}")
-    # Re-execute the script with sudo (mock for test)
-    exec sudo "$0" "${original_args[@]}"
-    # If exec fails for some reason
-    die 1 "Failed to escalate privileges with sudo"
-  else
-    # No sudo, and no direct access - we can't proceed
-    die 1 "Cannot access backup directory '$backup_dir' and sudo is not available."
-  fi
-}
-
-# Test scenarios:
-# $1: EUID (0=root, other=non-root)
-# $2: backup directory (with 'accessible_dir' = accessible, else = not accessible)
-# $3: no_sudo flag (1=true, 0=false)
-# $4: sudo available flag ('yes'=available, else=not available)
-
-# Set up mocks for testing
-EUID_MOCK="$1"
-SUDO_AVAILABLE="$4"
-
-# Run the test
-handle_privileges "$2" "$3" "mockarg1" "mockarg2"
-EOT
-  chmod +x "$test_dir/test_privileges.sh"
-  
-  # Test scenarios:
-  
-  # Scenario 1: Running as root - should always succeed regardless of access
-  run "$test_dir/test_privileges.sh" "0" "/var/backups/not_accessible" "0" "no"
-  [[ "$output" =~ "Running with root privileges" ]]
-  
-  # Scenario 2: Non-root with accessible directory - should succeed without sudo
-  run "$test_dir/test_privileges.sh" "1000" "/home/user/accessible_dir" "0" "no"
-  [[ "$output" =~ "Direct access to backup directory" ]]
-  
-  # Scenario 3: Non-root with inaccessible directory, sudo available - should escalate
-  run "$test_dir/test_privileges.sh" "1000" "/var/backups/not_accessible" "0" "yes"
-  [[ "$output" =~ "Elevated privileges required" ]]
-  [[ "$output" =~ "EXEC: would escalate" ]]
-  
-  # Scenario 4: Non-root with inaccessible directory, sudo not available - should fail
-  run "$test_dir/test_privileges.sh" "1000" "/var/backups/not_accessible" "0" "no"
-  [[ "$output" =~ "ERROR: exit code 1" ]]
-  [[ "$output" =~ "Cannot access backup directory" ]]
-  [[ "$output" =~ "sudo is not available" ]]
-  
-  # Scenario 5: Non-root with inaccessible directory, --no-sudo option - should fail without attempting sudo
-  run "$test_dir/test_privileges.sh" "1000" "/var/backups/not_accessible" "1" "yes"
-  [[ "$output" =~ "ERROR: exit code 1" ]]
-  [[ "$output" =~ "Cannot access backup directory" ]]
-  [[ "$output" =~ "--no-sudo option is set" ]]
+  [[ ! "$output" == *"dir_to_match"* ]]
 }
 
 # Test colorized diff output
@@ -773,14 +510,15 @@ EOT
   [ "$status" -eq 0 ]
   
   # Get the backup directory
-  local backup_id=$(basename "$output")
+  local backup_id
+  backup_id=$(basename "$output")
   
   # Create a restore target with modified content
   local restore_dir="$TEST_TEMP_DIR/color_diff_test"
   mkdir -p "$restore_dir"
   
   # Copy original files
-  cp -r "$TEST_SOURCE_DIR"/* "$restore_dir"/
+  cp -a "$TEST_SOURCE_DIR"/* "$restore_dir"/
   
   # Modify a file to create a difference
   echo "modified content" > "$restore_dir/file1.txt"
@@ -793,16 +531,16 @@ EOT
   [ "$status" -eq 0 ]
   
   # Should contain enhanced formatting elements
-  [[ "$output" =~ "=======================" ]]
-  [[ "$output" =~ "Comparing" ]]
-  [[ "$output" =~ "Using diff tool" ]]
+  [[ "$output" == *"======================="* ]]
+  [[ "$output" == *"Comparing"* ]]
+  [[ "$output" == *"Using diff tool"* ]]
   
   # Should provide a summary
-  [[ "$output" =~ "Comparison Summary:" ]]
-  [[ "$output" =~ "Identical files:" ]]
-  [[ "$output" =~ "Files with differences:" ]]
-  [[ "$output" =~ "Files only in source:" ]]
-  [[ "$output" =~ "Files only in checkpoint:" ]]
+  [[ "$output" == *"Comparison Summary:"* ]]
+  [[ "$output" == *"Identical files:"* ]]
+  [[ "$output" == *"Files with differences:"* ]]
+  [[ "$output" == *"Files only in source:"* ]]
+  [[ "$output" == *"Files only in checkpoint:"* ]]
 }
 
 # Test comparing two checkpoints directly
@@ -812,7 +550,8 @@ EOT
   # First backup
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
   [ "$status" -eq 0 ]
-  local first_backup_id=$(basename "$output")
+  local first_backup_id
+  first_backup_id=$(basename "$output")
   
   # Wait a second to ensure different timestamp
   sleep 1
@@ -824,7 +563,8 @@ EOT
   # Create second backup
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
   [ "$status" -eq 0 ]
-  local second_backup_id=$(basename "$output")
+  local second_backup_id
+  second_backup_id=$(basename "$output")
   
   # Compare the two backups
   run bash -c "$CHECKPOINT -d \"$TEST_BACKUP_DIR\" --from \"$first_backup_id\" --compare-with \"$second_backup_id\" -v"
@@ -835,16 +575,16 @@ EOT
   [ "$status" -eq 0 ]
   
   # Should contain comparison information
-  [[ "$output" =~ "Comparing checkpoints" ]]
-  [[ "$output" =~ "$first_backup_id" ]]
-  [[ "$output" =~ "$second_backup_id" ]]
+  [[ "$output" == *"Comparing checkpoints"* ]]
+  [[ "$output" == *"$first_backup_id"* ]]
+  [[ "$output" == *"$second_backup_id"* ]]
   
   # Should show differences
-  [[ "$output" =~ "File differs:" ]]
-  [[ "$output" =~ "Files only in second checkpoint:" ]]
+  [[ "$output" == *"File differs:"* ]]
+  [[ "$output" == *"Files only in second checkpoint:"* ]]
   
   # Should show summary
-  [[ "$output" =~ "Comparison Summary:" ]]
+  [[ "$output" == *"Comparison Summary:"* ]]
 }
 
 # Test comparing with detailed output
@@ -854,7 +594,8 @@ EOT
   # First backup
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
   [ "$status" -eq 0 ]
-  local first_backup_id=$(basename "$output")
+  local first_backup_id
+  first_backup_id=$(basename "$output")
   
   # Wait a second to ensure different timestamp
   sleep 1
@@ -867,7 +608,8 @@ EOT
   # Create second backup
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
   [ "$status" -eq 0 ]
-  local second_backup_id=$(basename "$output")
+  local second_backup_id
+  second_backup_id=$(basename "$output")
   
   # Compare the two backups with detailed output
   run bash -c "$CHECKPOINT -d \"$TEST_BACKUP_DIR\" --from \"$first_backup_id\" --compare-with \"$second_backup_id\" --detailed -v"
@@ -878,13 +620,13 @@ EOT
   [ "$status" -eq 0 ]
   
   # Should contain detailed comparison information
-  [[ "$output" =~ "Comparing checkpoints" ]]
+  [[ "$output" == *"Comparing checkpoints"* ]]
   
   # With detailed mode, should show the actual differences in files
-  [[ "$output" =~ "File differs:" ]]
+  [[ "$output" == *"File differs:"* ]]
   
   # Should also include a list of all files with differences
-  [[ "$output" =~ "List of all files with differences:" ]]
+  [[ "$output" == *"List of all files with differences:"* ]]
 }
 
 # Test comparing specific file patterns between backups
@@ -894,7 +636,8 @@ EOT
   # First backup
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
   [ "$status" -eq 0 ]
-  local first_backup_id=$(basename "$output")
+  local first_backup_id
+  first_backup_id=$(basename "$output")
   
   # Wait a second to ensure different timestamp
   sleep 1
@@ -907,7 +650,8 @@ EOT
   # Create second backup
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
   [ "$status" -eq 0 ]
-  local second_backup_id=$(basename "$output")
+  local second_backup_id
+  second_backup_id=$(basename "$output")
   
   # Compare only *.txt files between the backups
   run bash -c "$CHECKPOINT -d \"$TEST_BACKUP_DIR\" --from \"$first_backup_id\" --compare-with \"$second_backup_id\" --files \"*.txt\" -v"
@@ -918,13 +662,25 @@ EOT
   [ "$status" -eq 0 ]
   
   # Should show pattern comparison
-  [[ "$output" =~ "Comparing pattern: *.txt" ]]
+  [[ "$output" == *"Comparing pattern: *.txt"* ]]
   
   # Should find the modified txt file
-  [[ "$output" =~ "file1.txt" ]]
+  [[ "$output" == *"file1.txt"* ]]
   
   # Should NOT show the log or config files
-  [[ ! "$output" =~ "app.log" ]]
-  [[ ! "$output" =~ "config.ini" ]]
+  [[ ! "$output" == *"app.log"* ]]
+  [[ ! "$output" == *"config.ini"* ]]
 }
+
+# Test the real is_root_or_sudo predicate (replaces the former phantom-function
+# tests that exercised non-existent handle_privileges/check_sudo_available code).
+@test "is_root_or_sudo reflects the current EUID" {
+  eval "$(grep -E '^is_root_or_sudo\(\)' "$CHECKPOINT")"
+  if ((EUID == 0)); then
+    is_root_or_sudo
+  else
+    ! is_root_or_sudo
+  fi
+}
+
 #fin

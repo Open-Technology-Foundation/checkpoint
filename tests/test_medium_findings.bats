@@ -164,9 +164,12 @@ count_backups() {
     --to "$restore_dir" --files '*.js'
   [ "$status" -eq 0 ]
 
-  echo "$output" | grep -q 'app\.js'    # the matching file IS previewed
-  ! echo "$output" | grep -q 'json'     # app.json must NOT be previewed
-  ! echo "$output" | grep -q '\.bak'    # notes.js.bak must NOT be previewed
+  local out="$output"
+  grep -q 'app\.js' <<< "$out"          # the matching file IS previewed
+  run grep -q 'json' <<< "$out"         # app.json must NOT be previewed
+  [ "$status" -ne 0 ]
+  run grep -q '\.bak' <<< "$out"        # notes.js.bak must NOT be previewed
+  [ "$status" -ne 0 ]
 }
 
 # M2 ----------------------------------------------------------------------
@@ -177,14 +180,17 @@ count_backups() {
   eval "$(awk '/^_backup_rsync_opts\(\) \{$/,/^}$/' "$CHECKPOINT")"
 
   local -a opts=()
+  # shellcheck disable=SC2034  # consumed by the eval'd _backup_rsync_opts
   local -i VERBOSE=0 CROSS_MOUNTS=0
   _backup_rsync_opts opts
   printf '%s\n' "${opts[@]}" | grep -qx -- '-x'
 
   local -a opts2=()
+  # shellcheck disable=SC2034  # reassigned for the eval'd _backup_rsync_opts
   CROSS_MOUNTS=1
   _backup_rsync_opts opts2
-  ! printf '%s\n' "${opts2[@]}" | grep -qx -- '-x'
+  run grep -qx -- '-x' <<< "$(printf '%s\n' "${opts2[@]}")"
+  [ "$status" -ne 0 ]
 }
 
 # M1 ----------------------------------------------------------------------

@@ -122,7 +122,7 @@ count_backups() {
 
   [ "$status" -eq 0 ]
   # Exactly 2 files were transferred; the report must say 2, not 5.
-  [[ "$output" =~ "(2 files)" ]]
+  [[ "$output" == *"(2 files)"* ]]
 }
 
 # D2 ----------------------------------------------------------------------
@@ -138,7 +138,7 @@ count_backups() {
     --to "$restore_dir" --files '*.nonexistent_ext' -v
 
   [ "$status" -eq 0 ]
-  [[ "$output" =~ "No files matched" ]]
+  [[ "$output" == *"No files matched"* ]]
 }
 
 # E -----------------------------------------------------------------------
@@ -158,7 +158,7 @@ count_backups() {
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore --from "$id" --diff -v "$TEST_SOURCE_DIR"
 
   [ "$status" -eq 0 ]
-  [[ ! "$output" =~ "notes.txt~" ]]
+  [[ ! "$output" == *"notes.txt~"* ]]
 }
 
 # F -----------------------------------------------------------------------
@@ -197,6 +197,7 @@ count_backups() {
 
 # G2 ----------------------------------------------------------------------
 @test "LOW#G2: check_disk_space parses available space despite a wrapped df line" {
+  # shellcheck disable=SC2034  # consumed by the eval'd check_disk_space
   SOURCE_DIR="$TEST_SOURCE_DIR"
 
   # Mock df: a long device name wraps under -k (legacy) but stays single-line
@@ -241,6 +242,7 @@ count_backups() {
 
 # BCS0703 -----------------------------------------------------------------
 @test "BCS0703: _msg renders the icon passed as its first argument" {
+  # shellcheck disable=SC2034  # consumed by the eval'd _msg
   SCRIPT_NAME=checkpoint
   eval "$(awk '/^_msg\(\) \{$/,/^}$/' "$CHECKPOINT")"
 
@@ -311,6 +313,7 @@ check_dir_access does-not-exist-xyz
 # test did not match a top-level 'tmp/' (rel path has no leading slash), so
 # excluded dirs at the root were wrongly diffed.
 @test "LOW#K: _should_skip anchors directory patterns" {
+  # shellcheck disable=SC2034  # consumed by the eval'd _should_skip
   local -a SKIP_PATTERNS=('/.gudang/' '/tmp/' '/.temp/' '/temp/' '*~' '~*')
   eval "$(awk '/^_should_skip\(\) \{$/,/^}$/' "$CHECKPOINT")"
 
@@ -340,7 +343,8 @@ check_dir_access does-not-exist-xyz
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --from "$id1" \
     --compare-with "$id2" --files '*.js'
   [ "$status" -eq 0 ]
-  ! echo "$output" | grep -q 'v2-different'   # no content diff body without --detailed
+  run grep -q 'v2-different' <<< "$output"     # no content diff body without --detailed
+  [ "$status" -ne 0 ]
 }
 
 # M (L19) -----------------------------------------------------------------

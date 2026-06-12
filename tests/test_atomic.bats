@@ -41,11 +41,13 @@ teardown() {
   [ "$status" -eq 0 ]
   
   # Check no .tmp.* directories exist
-  local tmp_dirs=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name ".tmp.*" | wc -l)
+  local tmp_dirs
+  tmp_dirs=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name ".tmp.*" | wc -l)
   [ "$tmp_dirs" -eq 0 ]
   
   # Verify actual backup exists
-  local backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l)
+  local backup_count
+  backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l)
   [ "$backup_count" -eq 1 ]
 }
 
@@ -79,11 +81,13 @@ EOF
   [ "$status" -ne 0 ] || true  # May succeed if backup is too fast
   
   # No temp directories should remain
-  local tmp_dirs=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name ".tmp.*" 2>/dev/null | wc -l)
+  local tmp_dirs
+  tmp_dirs=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name ".tmp.*" 2>/dev/null | wc -l)
   [ "$tmp_dirs" -eq 0 ]
   
   # No partial backups with timestamp pattern
-  local partial_backups=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" 2>/dev/null | wc -l)
+  local partial_backups
+  partial_backups=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" 2>/dev/null | wc -l)
   [ "$partial_backups" -eq 0 ] || [ "$partial_backups" -eq 1 ]  # Either interrupted or completed
 }
 
@@ -98,14 +102,9 @@ EOF
   local pid=$!
   
   # Monitor for final backup directory appearance
-  local found_temp=0
   local found_final=0
   
   for i in {1..100}; do
-    # Check for temp directory
-    if find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name ".tmp.*" | grep -q .; then
-      found_temp=1
-    fi
     
     # Check for final directory
     if find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | grep -q .; then
@@ -146,11 +145,12 @@ EOF
   [ "$status2" -eq 0 ]
   
   # Both backups should exist
-  [ -d "$TEST_BACKUP_DIR/"*"_s1" ]
-  [ -d "$TEST_BACKUP_DIR/"*"_s2" ]
+  [ "$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name '*_s1' | wc -l)" -gt 0 ]
+  [ "$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name '*_s2' | wc -l)" -gt 0 ]
   
   # No temp directories remain
-  local tmp_dirs=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name ".tmp.*" | wc -l)
+  local tmp_dirs
+  tmp_dirs=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name ".tmp.*" | wc -l)
   [ "$tmp_dirs" -eq 0 ]
 }
 
@@ -159,8 +159,6 @@ EOF
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
   [ "$status" -eq 0 ]
   
-  # Get first backup name
-  local first_backup=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | head -n1)
   
   # Create second backup with hardlinking (if available)
   if command -v hardlink >/dev/null 2>&1; then
@@ -169,11 +167,13 @@ EOF
     [ "$status" -eq 0 ]
     
     # No temp directories remain
-    local tmp_dirs=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name ".tmp.*" | wc -l)
+    local tmp_dirs
+    tmp_dirs=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name ".tmp.*" | wc -l)
     [ "$tmp_dirs" -eq 0 ]
     
     # Both backups exist
-    local backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l)
+    local backup_count
+    backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l)
     [ "$backup_count" -eq 2 ]
   fi
 }
@@ -206,7 +206,8 @@ EOF
   sleep 0.5
   
   # No temp directories should remain
-  local tmp_dirs=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name ".tmp.*" 2>/dev/null | wc -l)
+  local tmp_dirs
+  tmp_dirs=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name ".tmp.*" 2>/dev/null | wc -l)
   [ "$tmp_dirs" -eq 0 ]
 }
 #fin

@@ -51,14 +51,15 @@ teardown() {
   if [ -d "$TEST_BACKUP_DIR/.checkpoint.lock" ]; then
     # Check that PID file exists and contains the right PID
     [ -f "$TEST_BACKUP_DIR/.checkpoint.lock/pid" ]
-    local lock_pid=$(cat "$TEST_BACKUP_DIR/.checkpoint.lock/pid")
+    local lock_pid
+    lock_pid=$(cat "$TEST_BACKUP_DIR/.checkpoint.lock/pid")
     [ "$lock_pid" = "$pid1" ]
   else
     # If backup completed too quickly, that's still a pass
     # Just verify the backup was created successfully
-    wait $pid1
-    [ $? -eq 0 ]
-    local backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "20*" | wc -l)
+    wait "$pid1"
+    local backup_count
+    backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "20*" | wc -l)
     [ "$backup_count" -gt 0 ]
   fi
 
@@ -73,7 +74,7 @@ teardown() {
   # Create a lock directory manually to simulate another process
   mkdir -p "$TEST_BACKUP_DIR/.checkpoint.lock"
   echo "$$" > "$TEST_BACKUP_DIR/.checkpoint.lock/pid"
-  echo "$(date -u +%s)" > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"
+  date -u +%s > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"
   
   # Try to create a backup with short timeout
   run timeout 2 "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR" --lock-timeout 1
@@ -90,14 +91,15 @@ teardown() {
   # Create a lock with a non-existent PID
   mkdir -p "$TEST_BACKUP_DIR/.checkpoint.lock"
   echo "999999" > "$TEST_BACKUP_DIR/.checkpoint.lock/pid"  # Very high PID unlikely to exist
-  echo "$(date -u +%s)" > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"
+  date -u +%s > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"
   
   # Should succeed because it detects stale lock
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
   [ "$status" -eq 0 ]
   
   # Verify backup was created
-  local backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l)
+  local backup_count
+  backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l)
   [ "$backup_count" -eq 1 ]
 }
 
@@ -105,7 +107,7 @@ teardown() {
   # Create a lock manually
   mkdir -p "$TEST_BACKUP_DIR/.checkpoint.lock"
   echo "$$" > "$TEST_BACKUP_DIR/.checkpoint.lock/pid"
-  echo "$(date -u +%s)" > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"
+  date -u +%s > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"
   
   # Should succeed with --no-lock even though lock exists
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR" --no-lock
@@ -129,7 +131,8 @@ teardown() {
   [ "$status" -eq 0 ]
   
   # Verify backup was created
-  local backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l)
+  local backup_count
+  backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l)
   [ "$backup_count" -eq 1 ]
 }
 
@@ -164,7 +167,8 @@ teardown() {
     wait $pid || true
     [ ! -d "$TEST_BACKUP_DIR/.checkpoint.lock" ]
     # Verify backup was created
-    local backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "20*" | wc -l)
+    local backup_count
+    backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "20*" | wc -l)
     [ "$backup_count" -gt 0 ]
   fi
 }
@@ -173,12 +177,14 @@ teardown() {
   # Create a lock
   mkdir -p "$TEST_BACKUP_DIR/.checkpoint.lock"
   echo "$$" > "$TEST_BACKUP_DIR/.checkpoint.lock/pid"
-  echo "$(date -u +%s)" > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"
+  date -u +%s > "$TEST_BACKUP_DIR/.checkpoint.lock/timestamp"
   
   # Try with very short timeout
-  local start_time=$(date +%s)
+  local start_time
+  start_time=$(date +%s)
   run timeout 5 "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR" --lock-timeout 2
-  local end_time=$(date +%s)
+  local end_time
+  end_time=$(date +%s)
   
   # Should fail
   [ "$status" -ne 0 ]
@@ -209,11 +215,13 @@ teardown() {
   wait $pid2
   
   # Both backups should exist
-  local backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l)
+  local backup_count
+  backup_count=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l)
   [ "$backup_count" -eq 2 ]
   
   # Second backup should have the suffix
-  local second_backup=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "*_second" | wc -l)
+  local second_backup
+  second_backup=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "*_second" | wc -l)
   [ "$second_backup" -eq 1 ]
 }
 
@@ -228,7 +236,8 @@ teardown() {
   # Check lock directory exists and has correct ownership
   if [ -d "$TEST_BACKUP_DIR/.checkpoint.lock" ]; then
     # Lock directory should be owned by current user
-    local lock_owner=$(stat -c "%U" "$TEST_BACKUP_DIR/.checkpoint.lock" 2>/dev/null || stat -f "%Su" "$TEST_BACKUP_DIR/.checkpoint.lock")
+    local lock_owner
+    lock_owner=$(stat -c "%U" "$TEST_BACKUP_DIR/.checkpoint.lock" 2>/dev/null || stat -f "%Su" "$TEST_BACKUP_DIR/.checkpoint.lock")
     [ "$lock_owner" = "$(whoami)" ]
   fi
   
@@ -242,7 +251,8 @@ teardown() {
   [ "$status" -eq 0 ]
   
   # Get the backup name
-  local backup_name=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | head -n1 | xargs basename)
+  local backup_name
+  backup_name=$(find "$TEST_BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | head -n1 | xargs basename)
   
   # Create a lock as if another backup is running
   mkdir -p "$TEST_BACKUP_DIR/.checkpoint.lock"
