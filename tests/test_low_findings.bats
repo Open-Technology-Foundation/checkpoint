@@ -115,6 +115,8 @@ count_backups() {
   printf 'y\n' > "$restore_dir/unrelated2.txt"
   printf 'z\n' > "$restore_dir/unrelated3.txt"
 
+  # Non-empty target + non-interactive => must opt in explicitly (H1 fail-safe).
+  export CHECKPOINT_AUTO_CONFIRM=1
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore --from "$id" \
     --to "$restore_dir" --files 'docs/*.md' -v
 
@@ -269,6 +271,25 @@ count_backups() {
     --to "$TEST_SOURCE_DIR" --lock-timeout 1 -q
 
   [ "$status" -eq 0 ]
+}
+
+# I (L5) ------------------------------------------------------------------
+# An ambiguous --from prefix that matches more than one checkpoint must be
+# rejected, not silently resolved to the newest match (which can restore the
+# wrong snapshot). The unpatched partial-match branch took matches[0].
+@test "LOW#I: ambiguous --from prefix is rejected, not silently resolved to newest" {
+  mkdir -p "$TEST_BACKUP_DIR/20260101_120000" "$TEST_BACKUP_DIR/20260101_130000"
+  printf 'old\n' > "$TEST_BACKUP_DIR/20260101_120000/file1.txt"
+  printf 'new\n' > "$TEST_BACKUP_DIR/20260101_130000/file1.txt"
+
+  local restore_dir="$TEST_TEMP_DIR/restore"
+  mkdir -p "$restore_dir"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore --from 20260101 \
+    --to "$restore_dir" -q
+
+  [ "$status" -ne 0 ]                       # ambiguous id rejected
+  [ ! -f "$restore_dir/file1.txt" ]         # nothing restored
 }
 
 #fin

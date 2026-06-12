@@ -238,4 +238,27 @@ count_backups() {
   [ -f "$lockdir/pid" ]
 }
 
+# Finding 10 (H1) ---------------------------------------------------------
+# Fail-safe restore: in a non-interactive context (no controlling TTY) and with
+# no explicit CHECKPOINT_AUTO_CONFIRM opt-in, restore into a non-empty target
+# must REFUSE rather than silently overwrite the user's files. The unpatched
+# gate auto-confirmed whenever stdin was not a TTY.
+@test "HIGH#10: non-interactive restore into a non-empty target refuses without CHECKPOINT_AUTO_CONFIRM" {
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id="${output##*/}"
+
+  local restore_dir="$TEST_TEMP_DIR/restore"
+  mkdir -p "$restore_dir"
+  printf 'MINE\n' > "$restore_dir/file1.txt"
+
+  unset CHECKPOINT_AUTO_CONFIRM   # no explicit automation opt-in
+  # bats provides no controlling TTY on stdin, so this is the non-interactive path.
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q --restore --from "$id" --to "$restore_dir"
+
+  [ "$status" -ne 0 ]
+  run cat "$restore_dir/file1.txt"
+  [ "$output" = "MINE" ]
+}
+
 #fin

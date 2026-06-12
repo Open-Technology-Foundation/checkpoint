@@ -83,6 +83,7 @@ declare -i COMPARE_DETAILED=0 # Show detailed file content differences
 
 # Additional operational settings
 declare -i NO_SUDO=0        # --no-sudo: hard-error on unwritable dir, no sudo advice
+declare -i CROSS_MOUNTS=0   # --cross-mounts: allow rsync/du to descend into mounted filesystems
 
 # Lock management settings
 declare -i USE_LOCKING=1    # Lockfile for concurrency protection
@@ -612,18 +613,44 @@ _cleanup() {
 }
 trap '_cleanup $?' SIGINT SIGTERM EXIT
 
+# _backup_rsync_opts: Populate a caller-named array with rsync options for backup
+# Built as a function so the option set (notably the one-file-system default)
+# is unit-testable in isolation via extract-and-eval.
+# Args: $1 - name of the array variable to populate (nameref)
+# Globals: VERBOSE, CROSS_MOUNTS (read)
+_backup_rsync_opts() {
+  local -n _bopts=$1
+  # -a archive, -l preserve symlinks as symlinks
+  _bopts=(-a -l)
+  # Progress only when verbose AND attached to a terminal.
+  ((VERBOSE)) && [[ -t 1 ]] && _bopts+=(-h --progress)
+  # One-file-system by default: a mount point inside the source (which may be
+  # huge, remote, or a pseudo-filesystem) must not be silently sucked into the
+  # backup. --cross-mounts opts back into recursing across mounts.
+  ((CROSS_MOUNTS)) || _bopts+=(-x)
+}
+
 # check_disk_space: Verify sufficient disk space for backup
 # Args: $1 - Directory where backup will be stored
 # Returns: 0 if sufficient space is available, 1 if not
-# Globals: SOURCE_DIR
+# Globals: SOURCE_DIR, CROSS_MOUNTS
 check_disk_space() {
   local -- dir=$1
   local -i src_size=0 required_space=0 available_space=0
 
-  # Source size in KB. Guard du so a transient failure can't abort under errexit;
-  # a zero default fails safe (required_space=0 lets the backup proceed and rsync
-  # surface any real problem).
-  src_size=$(du -sk "$SOURCE_DIR" 2>/dev/null | cut -f1) || src_size=0
+  # Mirror the backup's one-file-system default: measure only what rsync will
+  # actually copy (du -x stays on a single filesystem). --cross-mounts removes
+  # the restriction to match the corresponding rsync behavior.
+  local -a du_opts=(-sk)
+  ((CROSS_MOUNTS)) || du_opts+=(-x)
+
+  # Source size in KB. A du failure is surfaced as a soft warning (not silently
+  # swallowed) and the precheck is skipped (src_size=0 => required_space=0),
+  # which fails open and lets rsync surface any real space problem.
+  if ! src_size=$(du "${du_opts[@]}" "$SOURCE_DIR" 2>/dev/null | cut -f1); then
+    warn 'Could not measure source size; skipping the disk-space precheck'
+    src_size=0
+  fi
   [[ $src_size =~ ^[0-9]+$ ]] || src_size=0
 
   # Add 10% buffer for safety
@@ -689,11 +716,26 @@ _resolve_checkpoint() {
     echo "$backup_dir/$checkpoint_id"
   else
     # Partial match, constrained to real checkpoints (both -name filters AND,
-    # so .tmp.* and .checkpoint.lock can never resolve).
+    # so .tmp.* and .checkpoint.lock can never resolve). Escape glob
+    # metacharacters in the id so it is matched literally (find -name treats
+    # *, ?, [ as patterns) rather than as an attacker-influenced glob.
+    local -- id_glob=$checkpoint_id
+    id_glob=${id_glob//\\/\\\\}
+    id_glob=${id_glob//\*/\\*}
+    id_glob=${id_glob//\?/\\?}
+    id_glob=${id_glob//\[/\\[}
     mapfile -t matches < <(find "$backup_dir" -maxdepth 1 -type d \
-      -name "$TIMESTAMP_PATTERN" -name "*$checkpoint_id*" | sort -r)
+      -name "$TIMESTAMP_PATTERN" -name "*$id_glob*" | sort -r)
     ((${#matches[@]})) \
       || die 1 "$label ${checkpoint_id@Q} not found in ${backup_dir@Q}"
+    # Ambiguous ids must not silently resolve to the newest match: that can
+    # restore the wrong snapshot. Refuse and list the candidates instead.
+    if ((${#matches[@]} > 1)); then
+      error "$label ${checkpoint_id@Q} is ambiguous; ${#matches[@]} checkpoints match:"
+      local -- m
+      for m in "${matches[@]}"; do error "  ${m##*/}"; done
+      die 22 'Specify a full checkpoint id'
+    fi
     echo "${matches[0]}"
   fi
 }
@@ -719,6 +761,20 @@ _detect_diff_tool() {
     _dt_tool='colordiff'; _dt_opts=(-u); _dt_name='colordiff'
   else
     _dt_tool='diff'; _dt_opts=(-u); _dt_name='diff'
+  fi
+}
+
+# _emit_diff_header: Print a per-file "differs" header before its diff hunk
+# Verbose: the decorated multi-line header. Quiet: a single minimal marker to
+# stdout, so even a -q diff delineates which file each hunk belongs to.
+# Args: $1 - relative path of the differing file
+# Globals: VERBOSE, BOLD, YELLOW, NC (read)
+_emit_diff_header() {
+  if ((VERBOSE)); then
+    vecho "${BOLD}${YELLOW}File differs:${NC} $1"
+    vecho "${BOLD}---------------------------------------------------${NC}"
+  else
+    printf '=== %s ===\n' "$1"
   fi
 }
 
@@ -770,51 +826,55 @@ compare_files() {
   if ((${#file_patterns[@]})); then
     vecho "${BOLD}Comparing specific files/patterns${NC}"
 
-    local -- find_pattern
+    # Enumerate exactly the files a selective restore would transfer, using
+    # rsync's own filter engine with the SAME --include/--exclude arguments the
+    # restore path uses. This guarantees the preview cannot drift from what
+    # restore actually does. (The old find -path "*PATTERN*" matched substrings
+    # of the whole path, so '*.js' wrongly previewed app.json / notes.js.bak.)
+    local -a inc_args=('--include=*/')
     for pattern in "${file_patterns[@]}"; do
       vecho "${BOLD}Comparing pattern:${NC} ${YELLOW}$pattern${NC}"
+      inc_args+=("--include=$pattern")
+    done
 
-      find_pattern="*${pattern}*"
+    # Dry-run against an empty scratch dir so every matching file is itemized
+    # (dry-running against the populated target would hide identical files).
+    local -- scratch=''
+    scratch=$(mktemp -d 2>/dev/null) || scratch=''
+    local -a selected=()
+    if [[ -n $scratch ]]; then
+      mapfile -t selected < <(
+        rsync -rn --out-format='%n' "${inc_args[@]}" --exclude='*' \
+          "$checkpoint_dir"/ "$scratch"/ 2>/dev/null | sort -u)
+      rm -rf "$scratch"
+    fi
 
-      # Find files matching pattern in the checkpoint
-      while IFS= read -r checkpoint_file; do
-        # Get relative path
-        rel_path="${checkpoint_file#"$checkpoint_dir"/}"
-        # Corresponding file in source
-        source_file="$source_dir/$rel_path"
+    for rel_path in "${selected[@]}"; do
+      [[ -n $rel_path ]] || continue
+      checkpoint_file="$checkpoint_dir/$rel_path"
+      # rsync lists directories (trailing /) too; only diff regular files.
+      [[ -f $checkpoint_file ]] || continue
+      source_file="$source_dir/$rel_path"
 
-        if [[ -f $source_file ]]; then
-          # Both files exist, check if they're identical
-          if cmp -s "$source_file" "$checkpoint_file"; then
-            identical_files+=1
-            vecho "${GREEN}Identical file:${NC} $rel_path"
-          else
-            different_files+=1
-            vecho "${BOLD}${YELLOW}File differs:${NC} $rel_path"
-            vecho "${BOLD}---------------------------------------------------${NC}"
-            "$diff_tool" "${diff_opts[@]}" "$source_file" "$checkpoint_file" ||:
-            echo
-          fi
+      if [[ -f $source_file ]]; then
+        if cmp -s "$source_file" "$checkpoint_file"; then
+          identical_files+=1
+          vecho "${GREEN}Identical file:${NC} $rel_path"
         else
-          checkpoint_only_files+=1
+          different_files+=1
+          _emit_diff_header "$rel_path"
+          "$diff_tool" "${diff_opts[@]}" "$source_file" "$checkpoint_file" ||:
+          echo
+        fi
+      else
+        checkpoint_only_files+=1
+        if ((VERBOSE)); then
           vecho "${RED}File exists only in checkpoint:${NC} $rel_path"
-          echo
+        else
+          printf 'only in checkpoint: %s\n' "$rel_path"
         fi
-      done < <(find "$checkpoint_dir" -type f -path "$find_pattern" 2>/dev/null | sort)
-
-      # Also check for files in source that aren't in the checkpoint
-      while IFS= read -r source_file; do
-        # Get relative path
-        rel_path="${source_file#"$source_dir"/}"
-        # Corresponding file in checkpoint
-        checkpoint_file="$checkpoint_dir/$rel_path"
-
-        if [[ ! -f $checkpoint_file ]]; then
-          source_only_files+=1
-          vecho "${GREEN}File exists only in source:${NC} $rel_path"
-          echo
-        fi
-      done < <(find "$source_dir" -type f -path "$find_pattern" 2>/dev/null | sort)
+        echo
+      fi
     done
   else
     # Compare all files
@@ -837,14 +897,17 @@ compare_files() {
           vecho "${GREEN}Identical file:${NC} $rel_path"
         else
           different_files+=1
-          vecho "${BOLD}${YELLOW}File differs:${NC} $rel_path"
-          vecho "${BOLD}---------------------------------------------------${NC}"
+          _emit_diff_header "$rel_path"
           "$diff_tool" "${diff_opts[@]}" "$source_file" "$checkpoint_file" ||:
           echo
         fi
       else
         checkpoint_only_files+=1
-        vecho "${RED}File exists only in checkpoint:${NC} $rel_path"
+        if ((VERBOSE)); then
+          vecho "${RED}File exists only in checkpoint:${NC} $rel_path"
+        else
+          printf 'only in checkpoint: %s\n' "$rel_path"
+        fi
         echo
       fi
     done < <(find "$checkpoint_dir" -type f 2>/dev/null | sort)
@@ -1091,11 +1154,13 @@ restore_backup() {
     info "Using most recent checkpoint: ${cp_path##*/}"
   fi
 
-  # If diff mode is enabled, show the differences and exit
+  # If diff mode is enabled, show the differences and exit. The target (current
+  # files) must exist for a meaningful preview; compare_files validates both
+  # directories and its result is propagated rather than ignored.
   if ((diff_mode)); then
     info 'Diff mode: showing differences with checkpoint'
     # The correct order of arguments is important: current files first, then checkpoint
-    compare_files "$target_dir" "$cp_path" "${file_patterns[@]}"
+    compare_files "$target_dir" "$cp_path" "${file_patterns[@]}" || return 1
     return 0
   fi
 
@@ -1114,12 +1179,17 @@ restore_backup() {
       warn "Target directory ${target_dir@Q} is not empty."
     fi
 
-    # Auto-confirm only when non-interactive or CHECKPOINT_AUTO_CONFIRM is set.
-    if [[ ! -t 0 || -n ${CHECKPOINT_AUTO_CONFIRM:-} ]]; then
+    # Fail-safe: the ONLY non-interactive way to proceed is an explicit
+    # CHECKPOINT_AUTO_CONFIRM opt-in. A non-interactive context (no TTY on
+    # stdin) without that opt-in REFUSES rather than silently overwriting the
+    # user's files; the previous gate auto-confirmed on any non-TTY stdin.
+    if [[ -n ${CHECKPOINT_AUTO_CONFIRM:-} ]]; then
       if ((VERBOSE)); then
-        info 'Auto-confirming: non-interactive mode' \
-             'or CHECKPOINT_AUTO_CONFIRM is set'
+        info 'Auto-confirming: CHECKPOINT_AUTO_CONFIRM is set'
       fi
+    elif [[ ! -t 0 ]]; then
+      die 24 "Refusing to overwrite ${target_dir@Q} in a non-interactive context." \
+             'Set CHECKPOINT_AUTO_CONFIRM=1 to proceed, or use --dry-run to preview.'
     else
       # Interactive prompt with timeout
       local -- response=''
@@ -1385,6 +1455,8 @@ main() {
                   EXCLUDE_PATTERNS+=("$1")
                   ;;
        --no-sudo) NO_SUDO=1 ;;
+       --cross-mounts)
+                  CROSS_MOUNTS=1 ;;
     -k|--keep)    noarg "$@"; shift
                   if ! [[ $1 =~ ^[0-9]+$ ]]; then
                     die 22 "Invalid number for --keep option: ${1@Q}"
@@ -1433,7 +1505,7 @@ main() {
   # Note: DRY_RUN, DIFF_MODE, KEEP_COUNT, AGE_DAYS excluded — passed as
   # positional args to subfunctions that may modify their own copies
   readonly VERBOSE RESTORE_MODE HARDLINK_MODE NO_HARDLINK PRUNE_ONLY NO_SUDO \
-           USE_LOCKING LOCK_TIMEOUT FORCE_UNLOCK \
+           CROSS_MOUNTS USE_LOCKING LOCK_TIMEOUT FORCE_UNLOCK \
            COMPARE_MODE COMPARE_DETAILED LIST_MODE
 
   # Verify rsync present
@@ -1672,12 +1744,9 @@ main() {
   # Get relative path from source to backup dir for proper exclusion
   rel_exclude=$(get_relative_path "$SOURCE_DIR" "$BACKUP_DIR")
 
-  # Add progress indicator based on verbosity and terminal
-  # Define rsync options as an array - ensure symlinks are preserved
-  local -a rsync_opts=(-a -l)
-  if ((VERBOSE)) && [[ -t 1 ]]; then
-    rsync_opts+=(-h --progress)
-  fi
+  # Define rsync options (archive, symlinks, progress, one-file-system default).
+  local -a rsync_opts=()
+  _backup_rsync_opts rsync_opts
 
   # Build the rsync command with all exclusion patterns
   local -a exclusions=(

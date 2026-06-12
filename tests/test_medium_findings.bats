@@ -90,7 +90,10 @@ count_backups() {
   mkdir -p "$restore_dir"
   printf 'SECRET\n' > "$restore_dir/.env"   # only a hidden file present
 
-  # Non-interactive: confirmation is auto-confirmed, but it must be REACHED.
+  # With an explicit CHECKPOINT_AUTO_CONFIRM opt-in the restore proceeds non-
+  # interactively, but the emptiness gate must still be REACHED (the warning
+  # proves a dotfile-only target is correctly treated as non-empty).
+  export CHECKPOINT_AUTO_CONFIRM=1
   run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore --from "$id" \
     --to "$restore_dir" -v
 
@@ -134,6 +137,54 @@ count_backups() {
   [ "$status" -ne 0 ]                           # could not acquire the foreign lock
   [ -d "$TEST_BACKUP_DIR/.checkpoint.lock" ]    # foreign lock survived
   [ "$(count_backups)" -eq 0 ]                  # no backup created
+}
+
+# M3 ----------------------------------------------------------------------
+# The --diff preview must enumerate exactly the files a selective restore would
+# transfer. The unpatched preview used find -path "*PATTERN*", so '*.js' also
+# matched app.json and notes.js.bak (paths containing ".js"), which rsync's
+# anchored '*.js' include would never restore. Preview must equal restore.
+@test "MED#7: --diff --files '*.js' previews exactly what restore would restore" {
+  printf 'a\n' > "$TEST_SOURCE_DIR/app.js"
+  printf 'b\n' > "$TEST_SOURCE_DIR/app.json"
+  printf 'c\n' > "$TEST_SOURCE_DIR/notes.js.bak"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id="${output##*/}"
+
+  # Diverge all three in the target so any *listed* file would show a diff.
+  local restore_dir="$TEST_TEMP_DIR/restore"
+  mkdir -p "$restore_dir"
+  printf 'A\n' > "$restore_dir/app.js"
+  printf 'B\n' > "$restore_dir/app.json"
+  printf 'C\n' > "$restore_dir/notes.js.bak"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore --diff --from "$id" \
+    --to "$restore_dir" --files '*.js'
+  [ "$status" -eq 0 ]
+
+  echo "$output" | grep -q 'app\.js'    # the matching file IS previewed
+  ! echo "$output" | grep -q 'json'     # app.json must NOT be previewed
+  ! echo "$output" | grep -q '\.bak'    # notes.js.bak must NOT be previewed
+}
+
+# M2 ----------------------------------------------------------------------
+# Backups must not silently descend into mounted filesystems by default. The
+# rsync option set for a backup must carry -x (--one-file-system) unless the
+# user opts back in with --cross-mounts. Exercises the REAL opt builder.
+@test "MED#8: backup rsync opts carry --one-file-system by default, dropped under --cross-mounts" {
+  eval "$(awk '/^_backup_rsync_opts\(\) \{$/,/^}$/' "$CHECKPOINT")"
+
+  local -a opts=()
+  local -i VERBOSE=0 CROSS_MOUNTS=0
+  _backup_rsync_opts opts
+  printf '%s\n' "${opts[@]}" | grep -qx -- '-x'
+
+  local -a opts2=()
+  CROSS_MOUNTS=1
+  _backup_rsync_opts opts2
+  ! printf '%s\n' "${opts2[@]}" | grep -qx -- '-x'
 }
 
 #fin
