@@ -11,95 +11,117 @@
 # Provides tab completion for all checkpoint options and dynamic
 # completion of checkpoint IDs for restore/compare operations.
 
-# _checkpoint_find_backup_dir: Locate backup directory from args or defaults
-# Searches command line for -d/--backup-dir, falls back to environment/defaults
-# Returns: backup directory path on stdout
-_checkpoint_find_backup_dir() {
-  local i dir=""
+# Options that consume the following word. Used to tell an option's value
+# apart from a positional source-directory operand.
+_CHECKPOINT_ARG_OPTS='-d --backup-dir -s --suffix -f --from -t --to -x --exclude --files -k --keep --age --lock-timeout --compare-with'
 
-  # Check command line for explicit --backup-dir or -d
-  for ((i = 1; i < ${#COMP_WORDS[@]}; i++)); do
-    case "${COMP_WORDS[i]}" in
-      --backup-dir|--backup-dir=*|-d)
-        if [[ "${COMP_WORDS[i]}" == *=* ]]; then
-          dir="${COMP_WORDS[i]#*=}"
-        elif ((i + 1 < ${#COMP_WORDS[@]})); then
-          dir="${COMP_WORDS[i+1]}"
+# _checkpoint_find_backup_dir: Locate the backup directory for the current
+# command line, mirroring the script's own get_default_backup_dir().
+# An explicit -d/--backup-dir is used verbatim. Otherwise the backup root
+# (CHECKPOINT_BACKUP_DIR, /var/backups for root, ~/.checkpoint otherwise) is
+# joined with the canonical source path minus its leading slash -- the layout
+# checkpoint uses to keep same-basename projects from colliding.
+# Returns: backup directory path on stdout (empty if it cannot be determined)
+_checkpoint_find_backup_dir() {
+  local -- explicit='' src_dir='' word=''
+  local -i i skip_next=0
+
+  for ((i = 1; i < COMP_CWORD; i++)); do
+    word=${COMP_WORDS[i]}
+
+    if ((skip_next)); then
+      # bash splits --opt=value into three words on the '=' wordbreak; the
+      # value is one further along.
+      [[ $word == '=' ]] || skip_next=0
+      continue
+    fi
+
+    case $word in
+      --backup-dir=*)
+        explicit=${word#*=}
+        ;;
+      -d?*)
+        # Bundled short option with attached value (checkpoint parses -d/path
+        # as -d /path).
+        explicit=${word#-d}
+        ;;
+      -d|--backup-dir)
+        skip_next=1
+        # The value may be the next word, or the one after an '=' word.
+        if [[ ${COMP_WORDS[i+1]:-} == '=' ]]; then
+          explicit=${COMP_WORDS[i+2]:-}
+        else
+          explicit=${COMP_WORDS[i+1]:-}
         fi
-        break
+        ;;
+      *)
+        if [[ " $_CHECKPOINT_ARG_OPTS " == *" $word "* ]]; then
+          skip_next=1
+        elif [[ $word != -* ]]; then
+          src_dir=$word
+        fi
         ;;
     esac
   done
 
-  # Fall back to environment variable
-  if [[ -z "$dir" ]]; then
-    dir="${CHECKPOINT_BACKUP_DIR:-}"
+  if [[ -n $explicit ]]; then
+    printf '%s\n' "$explicit"
+    return 0
   fi
 
-  # Fall back to default locations based on source directory
-  if [[ -z "$dir" ]]; then
-    # Try to find source directory from remaining args
-    local src_dir=""
-    for ((i = ${#COMP_WORDS[@]} - 1; i >= 1; i--)); do
-      if [[ "${COMP_WORDS[i]}" != -* ]] && [[ -d "${COMP_WORDS[i]}" ]]; then
-        src_dir="${COMP_WORDS[i]}"
-        break
-      fi
-    done
-    [[ -z "$src_dir" ]] && src_dir="$PWD"
+  [[ -n $src_dir ]] || src_dir=$PWD
+  src_dir=$(realpath -- "$src_dir" 2>/dev/null) || return 0
+  [[ -d $src_dir ]] || return 0
 
-    local dir_name
-    dir_name=$(basename "$src_dir")
-
-    # Check default locations
-    if [[ -d "/var/backups/$dir_name" ]]; then
-      dir="/var/backups/$dir_name"
-    elif [[ -d "$HOME/.checkpoint/$dir_name" ]]; then
-      dir="$HOME/.checkpoint/$dir_name"
-    elif [[ -d "$src_dir/.gudang" ]]; then
-      dir="$src_dir/.gudang"
-    fi
+  local -- rel_path=${src_dir#/}
+  if [[ -n ${CHECKPOINT_BACKUP_DIR:-} ]]; then
+    printf '%s\n' "$CHECKPOINT_BACKUP_DIR/$rel_path"
+  elif ((EUID == 0)); then
+    printf '%s\n' "/var/backups/$rel_path"
+  else
+    printf '%s\n' "$HOME/.checkpoint/$rel_path"
   fi
-
-  echo "$dir"
 }
 
 # _checkpoint_list_ids: List available checkpoint IDs for completion
-# Uses backup directory to find checkpoint directories (20* timestamp format)
-# Returns: space-separated list of checkpoint IDs
+# Matches the script's TIMESTAMP_PATTERN so that stray directories, atomic
+# temporaries (.tmp.*) and the lock directory are never offered.
+# Returns: space-separated list of checkpoint IDs, newest first
 _checkpoint_list_ids() {
-  local backup_dir
+  local -- backup_dir dir
   backup_dir=$(_checkpoint_find_backup_dir)
+  [[ -n $backup_dir && -d $backup_dir ]] || return 0
 
-  if [[ -n "$backup_dir" ]] && [[ -d "$backup_dir" ]]; then
-    # List directories matching timestamp pattern (with optional suffix)
-    local ids=()
-    while IFS= read -r -d '' dir; do
-      ids+=("$(basename "$dir")")
-    done < <(find "$backup_dir" -maxdepth 1 -type d -name "20*" -print0 2>/dev/null | sort -z -r)
-    echo "${ids[*]}"
-  fi
+  local -a ids=()
+  while IFS= read -r -d '' dir; do
+    ids+=("${dir##*/}")
+  done < <(find "$backup_dir" -maxdepth 1 -type d \
+             -name '20[0-9][0-9][0-1][0-9][0-3][0-9]_[0-2][0-9][0-5][0-9][0-5][0-9]*' \
+             -print0 2>/dev/null | sort -z -r)
+
+  ((${#ids[@]})) && echo "${ids[*]}"
+  return 0
 }
 
 # _checkpoint_completion: Main completion function for checkpoint command
 _checkpoint_completion() {
-  local cur prev
+  local -- cur='' prev=''
   COMPREPLY=()
-  cur="${COMP_WORDS[COMP_CWORD]}"
-  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  cur=${COMP_WORDS[COMP_CWORD]}
+  prev=${COMP_WORDS[COMP_CWORD-1]}
 
   # All long options
-  local long_opts="--backup-dir --suffix --no-hardlink --hardlink --quiet
+  local -- long_opts='--backup-dir --suffix --no-hardlink --hardlink --quiet
     --verbose --list --exclude --cross-mounts --no-sudo --version --help
     --keep --age --prune-only
     --no-lock --lock-timeout --force-unlock
-    --restore --from --to --dry-run --diff --compare-with --detailed --files"
+    --restore --from --to --dry-run --diff --compare-with --detailed --files'
 
   # All short options
-  local short_opts="-d -s -n -q -v -l -x -r -f -t -k -p -V -h"
+  local -- short_opts='-d -s -n -q -v -l -x -r -f -t -k -p -V -h'
 
   # Context-sensitive completion based on previous word
-  case "$prev" in
+  case $prev in
     # Directory completion
     --backup-dir|-d|--to|-t)
       COMPREPLY=($(compgen -d -- "$cur"))
@@ -114,10 +136,12 @@ _checkpoint_completion() {
 
     # Dynamic checkpoint ID completion
     --from|-f|--compare-with)
-      local ids
-      ids=$(_checkpoint_list_ids)
-      if [[ -n "$ids" ]]; then
-        COMPREPLY=($(compgen -W "$ids" -- "$cur"))
+      # Not named 'ids': _checkpoint_list_ids declares an array by that name,
+      # and shellcheck conflates same-named locals across functions.
+      local -- id_list=''
+      id_list=$(_checkpoint_list_ids)
+      if [[ -n $id_list ]]; then
+        COMPREPLY=($(compgen -W "$id_list" -- "$cur"))
       fi
       return 0
       ;;
