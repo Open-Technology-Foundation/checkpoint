@@ -8,7 +8,7 @@
 #        checkpoint --list [-d DIR]
 #        checkpoint --restore [--from ID] [--to DIR]
 #
-# Version: 1.8.0
+# Version: 1.9.0
 # License: GPL-3.0
 
 # Require Bash >= 5.2 before any version-gated feature (shift_verbose, ${var@Q},
@@ -24,13 +24,12 @@ declare -rx PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 declare -x LC_ALL=C
 
 # Core configuration
-declare -r VERSION=1.8.0
+declare -r VERSION=1.9.0
 #shellcheck disable=SC2155
 declare -r SCRIPT_PATH=$(realpath -- "$0")
 declare -r SCRIPT_NAME=${SCRIPT_PATH##*/}
 
 declare -r TIMESTAMP_PATTERN='20[0-9][0-9][0-1][0-9][0-3][0-9]_[0-2][0-9][0-5][0-9][0-5][0-9]*'
-declare -- HARDLINK=''
 
 # =============================================================================
 # ENVIRONMENT AND MESSAGING
@@ -134,9 +133,6 @@ Privilege handling:
    of advising sudo
  - Non-root users can backup to user-writable directories
 
-To enable hardlinking (for space efficiency), install hardlink:
-    apt install hardlink
-
 Usage:
   $SCRIPT_NAME [OPTIONS] [directory]                   # Create checkpoint
   $SCRIPT_NAME --list [OPTIONS] [directory]            # List checkpoints
@@ -147,8 +143,8 @@ Options:
                         (default: context-dependent, see above)
   -s, --suffix SUF      Optional suffix to add to checkpoint name
                         (alphanumeric, dots, underscores and hyphens only)
-      --no-hardlink     Do not hardlink to previous backup
-      --hardlink        Hardlink to previous backup (default if available)
+      --no-hardlink     Do not hardlink to previous backup (full copy)
+      --hardlink        Hardlink unchanged files to previous backup (default)
   -q, --quiet           Quiet mode, minimal output
   -v, --verbose         Verbose output (default)
   -l, --list            List existing checkpoints
@@ -624,12 +620,15 @@ _cleanup() {
 trap '_cleanup $?' SIGINT SIGTERM EXIT
 
 # _backup_rsync_opts: Populate a caller-named array with rsync options for backup
-# Built as a function so the option set (notably the one-file-system default)
-# is unit-testable in isolation via extract-and-eval.
+# Built as a function so the option set (notably the one-file-system default
+# and the --link-dest reference) is unit-testable in isolation via
+# extract-and-eval.
 # Args: $1 - name of the array variable to populate (nameref)
+#       $2 - optional previous checkpoint to hardlink unchanged files against
 # Globals: VERBOSE, CROSS_MOUNTS (read)
 _backup_rsync_opts() {
   local -n _bopts=$1
+  local -- link_dest=${2:-}
   # -a archive, -l preserve symlinks as symlinks
   _bopts=(-a -l)
   # Progress only when verbose AND attached to a terminal. An if-guard (not an
@@ -641,15 +640,39 @@ _backup_rsync_opts() {
   # huge, remote, or a pseudo-filesystem) must not be silently sucked into the
   # backup. --cross-mounts opts back into recursing across mounts.
   ((CROSS_MOUNTS)) || _bopts+=(-x)
+  # Hardlink unchanged files against the previous checkpoint at transfer time.
+  # This replaces a post-hoc hardlink(1) content-hash walk over both trees: the
+  # old scheme read every byte of the new AND previous checkpoint after having
+  # already written a full copy, which pushed large sources past the 30s budget
+  # of callers such as a pre-destructive-command hook. rsync decides by its
+  # quick-check (size + mtime), so metadata-only churn costs a fresh copy that
+  # content hashing would have deduplicated -- an acceptable trade for turning
+  # three passes over the data into one.
+  if [[ -n $link_dest ]]; then
+    _bopts+=(--link-dest="$link_dest")
+  fi
 }
 
 # check_disk_space: Verify sufficient disk space for backup
 # Args: $1 - Directory where backup will be stored
+#       $2 - optional --link-dest reference; when set the precheck is skipped
 # Returns: 0 if sufficient space is available, 1 if not
 # Globals: SOURCE_DIR, CROSS_MOUNTS
 check_disk_space() {
   local -- dir=$1
+  local -- link_dest=${2:-}
   local -i src_size=0 required_space=0 available_space=0
+
+  # With --link-dest in play the transfer writes only the delta against the
+  # previous checkpoint, so a du of the whole source measures the wrong
+  # quantity -- typically over-estimating by orders of magnitude -- and costs a
+  # full recursive walk to do it. Skip the precheck and let rsync surface a
+  # genuine ENOSPC; the atomic temp dir plus the _cleanup trap remove any
+  # partial backup. This is the same fail-open posture as a du failure below.
+  if [[ -n $link_dest ]]; then
+    vecho 'Skipping disk-space precheck: incremental --link-dest backup'
+    return 0
+  fi
 
   # Mirror the backup's one-file-system default: measure only what rsync will
   # actually copy (du -x stays on a single filesystem). --cross-mounts removes
@@ -1429,8 +1452,6 @@ prune_backups() {
 main() {
   local -- user='' group='' fullbackup_dir='' rel_exclude='' pattern
 
-  HARDLINK=$(command -v hardlink 2>/dev/null) ||:
-
   # Parse command-line arguments
   while (($#)); do case $1 in
     -d|--backup-dir)
@@ -1446,7 +1467,6 @@ main() {
        --no-hardlink)
                   NO_HARDLINK=1 ;;
        --hardlink)
-                  [[ -n $HARDLINK ]] || die 18 "'hardlink' is not installed."
                   HARDLINK_MODE=1 ;;
     -q|--quiet)   VERBOSE=0 ;;
     -v|--verbose) VERBOSE=1 ;;
@@ -1521,9 +1541,10 @@ main() {
                   ;;
   esac; shift; done
 
-  # Auto-enable hardlinking when the tool is available and not explicitly
-  # disabled, so the runtime behavior matches the documented default.
-  if ((!HARDLINK_MODE)) && ((!NO_HARDLINK)) && [[ -n $HARDLINK ]]; then
+  # Hardlinking is on unless explicitly disabled. It no longer depends on an
+  # external hardlink(1) binary: rsync --link-dest does the work at transfer
+  # time, so the capability is always available.
+  if ((!NO_HARDLINK)); then
     HARDLINK_MODE=1
   fi
 
@@ -1739,8 +1760,18 @@ main() {
     fi
   fi
 
+  # Determine the most recent backup to hardlink against (before pruning —
+  # prune runs after the new backup is finalized). Resolved before the
+  # disk-space check because an incremental transfer changes what "required
+  # space" even means.
+  local -- lastbackup=''
+  if ((HARDLINK_MODE)); then
+    lastbackup=$(find "$BACKUP_DIR" -maxdepth 1 \
+      -type d -name "$TIMESTAMP_PATTERN" | sort | tail -n1)
+  fi
+
   # Check disk space
-  if ! check_disk_space "$BACKUP_DIR"; then
+  if ! check_disk_space "$BACKUP_DIR" "$lastbackup"; then
     die 15 "Insufficient disk space for backup in ${BACKUP_DIR@Q}"
   fi
 
@@ -1749,14 +1780,6 @@ main() {
   # Create temporary directory for atomic backup operation
   # Use .tmp prefix to clearly mark as temporary and exclude from listings
   TEMP_BACKUP_DIR=$(mktemp -d "$BACKUP_DIR"/.tmp.XXXXXX) || die 1 'Failed to create temp dir'
-
-  # Determine the most recent backup for hardlinking (before pruning — prune
-  # runs after the new backup is finalized)
-  local -- lastbackup
-  if ((HARDLINK_MODE)); then
-    lastbackup=$(find "$BACKUP_DIR" -maxdepth 1 \
-      -type d -name "$TIMESTAMP_PATTERN" | sort | tail -n1)
-  fi
 
   # Show progress based on VERBOSE setting
   info "Creating checkpoint backup ${fullbackup_dir@Q}"
@@ -1770,9 +1793,14 @@ main() {
   # Get relative path from source to backup dir for proper exclusion
   rel_exclude=$(get_relative_path "$SOURCE_DIR" "$BACKUP_DIR")
 
-  # Define rsync options (archive, symlinks, progress, one-file-system default).
+  # Define rsync options (archive, symlinks, progress, one-file-system default,
+  # and an incremental --link-dest against the previous checkpoint when one
+  # exists and hardlinking is enabled).
   local -a rsync_opts=()
-  _backup_rsync_opts rsync_opts
+  _backup_rsync_opts rsync_opts "$lastbackup"
+  if [[ -n $lastbackup ]]; then
+    info "Hardlinking unchanged files against ${lastbackup##*/}"
+  fi
 
   # Build the rsync command with all exclusion patterns
   local -a exclusions=(
@@ -1794,16 +1822,6 @@ main() {
   if ! rsync "${rsync_opts[@]}" "$SOURCE_DIR"/ "$TEMP_BACKUP_DIR"/ "${exclusions[@]}"; then
     rm -rf "$TEMP_BACKUP_DIR"
     die 5 'Rsync backup failed'
-  fi
-
-  # hardlink - perform on temporary directory
-  if ((HARDLINK_MODE)) && [[ -n $lastbackup ]]; then
-    if [[ -n $HARDLINK ]]; then
-      info "Hardlinking $lastbackup <-> $TEMP_BACKUP_DIR"
-      "$HARDLINK" --respect-name --ignore-mode --ignore-owner --ignore-time --minimum-size 1K --quiet \
-          "$lastbackup"/ "$TEMP_BACKUP_DIR"/ \
-        || warn 'Hardlink optimization failed (non-fatal)'
-    fi
   fi
 
   # Avoid clobbering an existing checkpoint (same-second timestamp or reused

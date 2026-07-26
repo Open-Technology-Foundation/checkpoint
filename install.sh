@@ -104,12 +104,6 @@ install_dependencies() {
     fi
   done
 
-  # Optional but recommended
-  local optional_deps=()
-  if ! command -v hardlink >/dev/null 2>&1; then
-    optional_deps+=("hardlink")
-  fi
-
   if (( ${#missing_deps[@]} == 0 )); then
     info "All required dependencies are already installed"
   else
@@ -159,22 +153,14 @@ install_dependencies() {
           brew install rsync findutils coreutils || die "brew install failed"
         else
           warn "Homebrew not found. Please install dependencies manually:"
-          warn "  brew install rsync findutils coreutils hardlink"
+          warn "  brew install rsync findutils coreutils"
         fi
         ;;
       *)
         warn "Unknown OS. Please install these dependencies manually:"
         warn "  Required: rsync find stat"
-        warn "  Optional: hardlink"
         ;;
     esac
-  fi
-
-  # Optional dependencies are not auto-installed (hardlink is the only one and
-  # checkpoint degrades gracefully without it); just advise the user.
-  if (( ${#optional_deps[@]} > 0 )); then
-    warn "Optional dependencies not found: ${optional_deps[*]}"
-    warn "Checkpoint will work without them but with reduced functionality"
   fi
 }
 

@@ -23,7 +23,7 @@ Checkpoint bridges the gap between informal backup practices and enterprise-grad
 - **Concurrency Protection**: Lockfile mechanism prevents data corruption from parallel operations
 - **Powerful Comparison**: Visualizes differences between snapshots with color-coded output
 - **Flexible Restoration**: Supports complete or selective file recovery with preview mode
-- **Space Optimization**: Automatic hardlinking between versions (when `hardlink` is installed) to minimize disk usage
+- **Space Optimization**: Automatic hardlinking between versions (via `rsync --link-dest`) to minimize disk usage and keep incremental checkpoints sub-second
 - **Backup Rotation**: Manages history by count or age for automatic cleanup
 - **Automation Support**: Non-interactive operation with timeout safeguards
 - **Smart Privilege Handling**: Detects whether the backup directory is writable and advises sudo when needed (never escalates on its own)
@@ -69,11 +69,6 @@ sudo mandb
 # Install bash completion
 curl -fsSL https://raw.githubusercontent.com/Open-Technology-Foundation/checkpoint/main/checkpoint.bash_completion -o checkpoint.bash_completion
 sudo cp checkpoint.bash_completion /usr/share/bash-completion/completions/checkpoint
-
-# Optional: Install hardlink for space efficiency
-sudo apt install hardlink  # Ubuntu/Debian
-# or
-brew install hardlink       # macOS
 ```
 
 ### Requirements
@@ -84,7 +79,6 @@ brew install hardlink       # macOS
 - `stat` - File metadata
 
 **Optional Dependencies**:
-- `hardlink` - Space-efficient backup storage
 - `delta` or `colordiff` - Enhanced diff visualization
 
 ## Quick Start
@@ -213,8 +207,8 @@ The locking mechanism:
 |--------|-------------|
 | `-d, --backup-dir DIR` | Custom backup location (default: context-dependent) |
 | `-s, --suffix SUF` | Add descriptive suffix to checkpoint name |
-| `--no-hardlink` | Do not hardlink to previous backup |
-| `--hardlink` | Hardlink to previous backup (default if available) |
+| `--no-hardlink` | Do not hardlink to previous backup (full copy) |
+| `--hardlink` | Hardlink unchanged files to previous backup (default) |
 | `-q, --quiet` | Minimal output (just backup path) |
 | `-v, --verbose` | Detailed output with progress (default) |
 | `-l, --list` | List existing checkpoints with sizes |
@@ -333,7 +327,7 @@ These patterns are automatically excluded from all backups:
 
 ### Space Efficiency
 
-With hardlinking enabled, checkpoint can achieve 90%+ space savings between similar versions by sharing identical files. Example:
+With hardlinking enabled (the default), checkpoint can achieve 90%+ space savings between similar versions by sharing identical files. Because `rsync --link-dest` links unchanged files during the transfer, that data is never re-read or re-written: an incremental checkpoint of a 5.9 GB tree completes in under half a second. Example:
 
 ```bash
 # First backup: 100MB
@@ -445,9 +439,46 @@ This project is licensed under the GPL-3.0 License - see the [LICENSE](LICENSE) 
 
 ## Version
 
-Current version: **1.8.0**
+Current version: **1.9.0**
 
 ### Recent Features
+
+#### v1.9.0 - Incremental backups via `rsync --link-dest`
+
+**Backups are now incremental.** Unchanged files are hardlinked to the previous
+checkpoint *during* the rsync transfer rather than being copied in full and
+deduplicated afterwards by a separate `hardlink(1)` content-hash pass over both
+trees. The old scheme made three passes over the data (a `du` precheck, a full
+copy, then a hash walk of the new *and* previous checkpoint); the new one makes
+a single pass and never re-reads or re-writes unchanged data.
+
+Measured on a 5.9 GB / 34,337-file source:
+
+| | before | after |
+|---|---:|---:|
+| first checkpoint (no predecessor) | 12.8 s | 13.3 s |
+| **subsequent checkpoint (steady state)** | **22.9 s** | **0.48 s** |
+
+This matters for callers on a deadline — notably pre-commit or
+pre-destructive-command hooks, where the old steady-state cost could exceed a
+30-second budget on a large repository and abort the snapshot precisely when it
+was most needed.
+
+**Behavioural notes:**
+- **`hardlink(1)` is no longer a dependency.** `--hardlink` previously failed
+  with exit 18 if the binary was absent; it now always works, and hardlinking is
+  enabled by default regardless of what is installed. `--no-hardlink` still opts
+  out and forces full copies.
+- **Linking is by rsync's quick check (size + mtime), not content hash.** A
+  file whose permissions or timestamps changed but whose contents did not will
+  now be stored as a fresh copy where the old content-hash pass would have
+  deduplicated it. The old pass also skipped files under 1 KB entirely, so small
+  files are deduplicated *better* than before.
+- **The disk-space precheck is skipped for incremental backups.** A `du` of the
+  whole source measures the wrong quantity when only a delta will be written
+  (over-estimating by orders of magnitude) and costs a full recursive walk to do
+  it. A genuine `ENOSPC` is still surfaced by rsync, and the atomic temp
+  directory plus cleanup trap remove any partial backup.
 
 #### v1.8.0 - Audit Remediation (58 findings)
 

@@ -1,7 +1,7 @@
 .\" checkpoint.1 - manpage for checkpoint utility
-.\" Generated for checkpoint v1.8.0
+.\" Generated for checkpoint v1.9.0
 .\"
-.TH CHECKPOINT 1 "June 2026" "checkpoint 1.8.0" "User Commands"
+.TH CHECKPOINT 1 "July 2026" "checkpoint 1.9.0" "User Commands"
 .SH NAME
 checkpoint \- create and restore timestamped directory snapshots
 .SH SYNOPSIS
@@ -46,11 +46,12 @@ Append \fISUFFIX\fR to the checkpoint name. Must contain only alphanumeric
 characters, dots, underscores, and hyphens.
 .TP
 \fB\-\-no\-hardlink\fR
-Disable hardlinking to previous backups. Each file will be copied independently.
+Disable hardlinking to previous backups. Every file is copied in full, which is
+slower and uses more space.
 .TP
 \fB\-\-hardlink\fR
-Enable hardlinking to previous backups for space efficiency. This is the default
-when the \fBhardlink\fR(1) utility is available.
+Hardlink unchanged files to the previous checkpoint for space and time
+efficiency. This is the default; no external utility is required.
 .TP
 \fB\-q\fR, \fB\-\-quiet\fR
 Minimal output. Only print the backup path on success.
@@ -161,7 +162,7 @@ Insufficient disk space for the backup.
 Failed to acquire the backup-directory lock.
 .TP
 .B 18
-Missing required dependency (rsync, or hardlink when --hardlink is requested).
+Missing required dependency (rsync).
 .TP
 .B 22
 Invalid argument (bad option, missing option value, invalid number).
@@ -308,10 +309,16 @@ Backups are created in temporary directories (prefixed with \fI.tmp.\fR) and
 only renamed to their final names after all operations complete successfully.
 This ensures no partial or corrupted backups exist.
 .SS "Hardlinking"
-When the \fBhardlink\fR(1) utility is available, identical files between
-checkpoints share the same disk blocks, potentially achieving 90%+ space savings
-for incremental backups. It is enabled by default whenever the utility is
-present; use \fB\-\-no\-hardlink\fR to disable it.
+Unchanged files are hardlinked to the previous checkpoint at transfer time via
+\fBrsync \-\-link\-dest\fR, so they share the same disk blocks, potentially
+achieving 90%+ space savings for incremental backups. Because unchanged data is
+never re-read or re-written, an incremental checkpoint of a large tree typically
+completes in well under a second.
+.PP
+Files are matched by rsync's quick check (size and modification time), so a
+change to permissions or timestamps alone causes a fresh copy rather than a
+link. Hardlinking is enabled by default and requires no external utility; use
+\fB\-\-no\-hardlink\fR to disable it.
 .SS "Default Exclusions"
 The following patterns are automatically excluded from all backups:
 .IP \(bu 3
@@ -326,7 +333,6 @@ The following patterns are automatically excluded from all backups:
 \fI.checkpoint.lock/\fR \- lock directories
 .SH SEE ALSO
 .BR rsync (1),
-.BR hardlink (1),
 .BR bats (1)
 .SH BUGS
 Report bugs at: https://github.com/okusi-id/checkpoint/issues
