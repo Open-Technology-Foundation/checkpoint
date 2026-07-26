@@ -1,7 +1,7 @@
 .\" checkpoint.1 - manpage for checkpoint utility
-.\" Generated for checkpoint v1.9.0
+.\" Generated for checkpoint v1.9.1
 .\"
-.TH CHECKPOINT 1 "July 2026" "checkpoint 1.9.0" "User Commands"
+.TH CHECKPOINT 1 "July 2026" "checkpoint 1.9.1" "User Commands"
 .SH NAME
 checkpoint \- create and restore timestamped directory snapshots
 .SH SYNOPSIS
@@ -135,6 +135,16 @@ Show detailed output when comparing checkpoints.
 \fB\-\-files\fR \fIPATTERN\fR
 Select specific files or patterns to restore or compare. Can be specified
 multiple times.
+.IP
+Patterns are matched by rsync's filter engine, so they behave exactly as they
+do for a selective restore. A pattern with no slash matches the file name
+alone, at any depth: \fI*.js\fR selects \fIapp.js\fR but not \fIapp.json\fR or
+\fInotes.js.bak\fR. A pattern containing a slash matches the end of the path,
+still at any depth, so \fIdocs/*.md\fR selects both \fIdocs/top.md\fR and
+\fIsrc/docs/mid.md\fR. Prefix a slash to anchor the pattern to the checkpoint
+root: \fI/docs/*.md\fR selects only \fIdocs/top.md\fR. The same selection is
+used by \fB\-\-restore\fR, \fB\-\-diff\fR and \fB\-\-compare\-with\fR, so a
+preview always reflects what a restore would move.
 .SH EXIT STATUS
 .TP
 .B 0

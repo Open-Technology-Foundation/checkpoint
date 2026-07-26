@@ -8,7 +8,7 @@
 #        checkpoint --list [-d DIR]
 #        checkpoint --restore [--from ID] [--to DIR]
 #
-# Version: 1.9.0
+# Version: 1.9.1
 # License: GPL-3.0
 
 # Require Bash >= 5.2 before any version-gated feature (shift_verbose, ${var@Q},
@@ -24,7 +24,7 @@ declare -rx PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 declare -x LC_ALL=C
 
 # Core configuration
-declare -r VERSION=1.9.0
+declare -r VERSION=1.9.1
 #shellcheck disable=SC2155
 declare -r SCRIPT_PATH=$(realpath -- "$0")
 declare -r SCRIPT_NAME=${SCRIPT_PATH##*/}
@@ -93,6 +93,9 @@ declare -ir LOCK_GRACE_PERIOD=5 # Grace window (s) for a pid-less lock being pop
 
 # Atomic operation settings
 declare -- TEMP_BACKUP_DIR='' # Temporary directory for atomic backup operations
+# Global (not a compare_files local) so the EXIT/SIGINT trap can reach it: a
+# local temp path is invisible to _cleanup and would leak on interrupt.
+declare -- SCRATCH_DIR=''     # Throwaway rsync dry-run target for --files previews
 
 # Messaging functions: _msg (core), vecho, info, success, warn, error, die
 _msg() {
@@ -282,12 +285,10 @@ check_dir_access() {
       parent_dir=$up
     done
 
-    # Test if we can write to the parent
     [[ -w $parent_dir ]]
     return
   fi
 
-  # Directory exists, test if we can write to it
   [[ -w $test_dir ]]
 }
 
@@ -309,13 +310,11 @@ get_default_backup_dir() {
   local -- source_path=$1
   local -- rel_path="${source_path#/}"
 
-  # Check if user specified a default via environment variable
   if [[ -n ${CHECKPOINT_BACKUP_DIR:-} ]]; then
     echo "$CHECKPOINT_BACKUP_DIR/$rel_path"
     return 0
   fi
 
-  # If running as root or with sudo, use system location
   if is_root_or_sudo; then
     echo "/var/backups/$rel_path"
     return 0
@@ -349,14 +348,14 @@ noarg() {
 # Creates consistent timestamp format used throughout the application for
 # checkpoint directory naming and ensuring sortable backup ordering
 # Returns: Current time in YYYYMMDD_HHMMSS format (e.g., "20250430_143052")
-isodate() { date +'%Y%m%d_%H%M%S'; }
+isodate() { printf '%(%Y%m%d_%H%M%S)T\n' -1; }
 
 # get_owner_info: Get owner and group of a file/directory
 # Args: $1 - Path to file/directory
 # Returns: Space-separated owner and group names (e.g. "user group")
 get_owner_info() {
   local -- path=$1
-  stat -c '%U %G' "$path"
+  stat -c '%U %G' -- "$path"
 }
 
 # get_canonical_path: Convert path to absolute/canonical form
@@ -407,8 +406,8 @@ _reclaim_stale_lock() {
   local -- lock_dir=$1
   local -- staged="$lock_dir.stale.$$"
   _validate_lock_path "$lock_dir"
-  mv -T "$lock_dir" "$staged" 2>/dev/null || return 1
-  rm -rf "$staged"
+  mv -T -- "$lock_dir" "$staged" 2>/dev/null || return 1
+  rm -rf -- "$staged"
   return 0
 }
 
@@ -421,25 +420,22 @@ acquire_lock() {
   local -- backup_dir=$1
   local -- lock_pid_raw lock_ts_raw lock_host this_host
   local -i lock_acquired=0
-  local -i start_time
-  start_time=$(date +%s)
+  local -i start_time=$EPOCHSECONDS
   local -i current_time=0
   local -i elapsed_time=0
   local -i lock_pid=0
   local -i lock_timestamp=0
   local -i lock_mtime=0 lock_age=0 pid_is_local=1
 
-  # Set lock directory path
   LOCK_DIR="$backup_dir"/.checkpoint.lock
 
   while ((!lock_acquired)); do
     # Try to create lock directory atomically
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-      # Lock acquired, write our PID and timestamp
+    if mkdir -- "$LOCK_DIR" 2>/dev/null; then
       echo "$$" > "$LOCK_DIR"/pid \
-        || { _validate_lock_path "$LOCK_DIR"; rm -rf "$LOCK_DIR"; die 1 'Failed to write lock PID'; }
-      date -u +%s > "$LOCK_DIR"/timestamp \
-        || { _validate_lock_path "$LOCK_DIR"; rm -rf "$LOCK_DIR"; die 1 'Failed to write lock timestamp'; }
+        || { _validate_lock_path "$LOCK_DIR"; rm -rf -- "$LOCK_DIR"; die 1 'Failed to write lock PID'; }
+      echo "$EPOCHSECONDS" > "$LOCK_DIR"/timestamp \
+        || { _validate_lock_path "$LOCK_DIR"; rm -rf -- "$LOCK_DIR"; die 1 'Failed to write lock timestamp'; }
       # Record the creating host without a fork (the hostname binary is also not
       # on the hardened PATH). Read back by the cross-host stale check below.
       printf '%s\n' "${HOSTNAME:-}" > "$LOCK_DIR"/hostname 2>/dev/null ||:
@@ -453,15 +449,15 @@ acquire_lock() {
         # or a true orphan. Grant a bounded grace window keyed on the lock dir's
         # age before reclaiming, so a lock another process is still populating is
         # never deleted out from under it.
-        lock_mtime=$(stat -c %Y "$LOCK_DIR" 2>/dev/null) || lock_mtime=0
-        current_time=$(date +%s)
+        lock_mtime=$(stat -c %Y -- "$LOCK_DIR" 2>/dev/null) || lock_mtime=0
+        current_time=$EPOCHSECONDS
         (( lock_age = current_time - lock_mtime ))
         if (( lock_age < LOCK_GRACE_PERIOD )); then
           sleep 1
           continue
         fi
         info 'Detected orphaned lock (no PID file), removing...'
-        _reclaim_stale_lock "$LOCK_DIR" || true
+        _reclaim_stale_lock "$LOCK_DIR" ||:
         continue
       fi
 
@@ -476,7 +472,7 @@ acquire_lock() {
       # make a dead lock look alive, blocking backups until the 24h age check.
       if [[ ! $lock_pid_raw =~ ^[1-9][0-9]*$ ]]; then
         info 'Detected lock with invalid PID, removing...'
-        _reclaim_stale_lock "$LOCK_DIR" || true
+        _reclaim_stale_lock "$LOCK_DIR" ||:
         continue
       fi
       lock_pid=$lock_pid_raw
@@ -509,17 +505,17 @@ acquire_lock() {
       # Same-host dead process => stale lock, reclaim it.
       if ((pid_is_local)) && ! kill -0 "$lock_pid" 2>/dev/null; then
         info "Detected stale lock from PID $lock_pid, removing..."
-        _reclaim_stale_lock "$LOCK_DIR" || true
+        _reclaim_stale_lock "$LOCK_DIR" ||:
         continue
       fi
 
       # Check if lock is too old (older than 24 hours). This is the only stale
       # test that applies to a foreign-host lock.
-      current_time=$(date +%s)
+      current_time=$EPOCHSECONDS
       if (( (current_time - lock_timestamp) > 86400 )); then
         info 'Lock is older than 24 hours, considering it stale...'
         if ((FORCE_UNLOCK)); then
-          _reclaim_stale_lock "$LOCK_DIR" || true
+          _reclaim_stale_lock "$LOCK_DIR" ||:
           continue
         else
           error 'Lock exists and is older than 24 hours.'
@@ -529,8 +525,7 @@ acquire_lock() {
         fi
       fi
 
-      # Check timeout
-      current_time=$(date +%s)
+      current_time=$EPOCHSECONDS
       elapsed_time=$((current_time - start_time))
 
       if ((elapsed_time >= LOCK_TIMEOUT)); then
@@ -542,7 +537,6 @@ acquire_lock() {
         return 1
       fi
 
-      # Wait a bit before retrying
       sleep 1
     fi
   done
@@ -574,13 +568,11 @@ release_lock() {
       [[ $lock_pid_raw =~ ^[0-9]+$ ]] || lock_pid_raw=0
       local -i lock_pid=$lock_pid_raw
       if ((lock_pid == $$)); then
-        # We own the lock, safe to remove
         _validate_lock_path "$target_lock_dir"
-        rm -rf "$target_lock_dir"
+        rm -rf -- "$target_lock_dir"
         info 'Lock released for backup directory'
         return 0
       else
-        # We don't own this lock
         return 1
       fi
     else
@@ -600,19 +592,21 @@ release_lock() {
 # Releases any locks held and removes temporary directories
 # Args: $1 - exit code to use (default: 0)
 # Returns: Never returns (exits with specified code)
-# Globals: LOCK_DIR, USE_LOCKING, TEMP_BACKUP_DIR
+# Globals: LOCK_DIR, USE_LOCKING, TEMP_BACKUP_DIR, SCRATCH_DIR
 _cleanup() {
   local -i exitcode=${1:-$?}
   trap - SIGINT SIGTERM EXIT
 
-  # Release lock if we're holding one
   if ((USE_LOCKING)) && [[ -n $LOCK_DIR ]]; then
     release_lock &>/dev/null ||:
   fi
 
-  # Clean up temporary backup directory if it exists
   if [[ -n $TEMP_BACKUP_DIR ]] && [[ -d $TEMP_BACKUP_DIR ]]; then
-    rm -rf "$TEMP_BACKUP_DIR" 2>/dev/null ||:
+    rm -rf -- "$TEMP_BACKUP_DIR" 2>/dev/null ||:
+  fi
+
+  if [[ -n $SCRATCH_DIR ]] && [[ -d $SCRATCH_DIR ]]; then
+    rm -rf -- "$SCRATCH_DIR" 2>/dev/null ||:
   fi
 
   exit "$exitcode"
@@ -683,7 +677,7 @@ check_disk_space() {
   # Source size in KB. A du failure is surfaced as a soft warning (not silently
   # swallowed) and the precheck is skipped (src_size=0 => required_space=0),
   # which fails open and lets rsync surface any real space problem.
-  if ! src_size=$(du "${du_opts[@]}" "$SOURCE_DIR" 2>/dev/null | cut -f1); then
+  if ! src_size=$(du "${du_opts[@]}" -- "$SOURCE_DIR" 2>/dev/null | cut -f1); then
     warn 'Could not measure source size; skipping the disk-space precheck'
     src_size=0
   fi
@@ -695,7 +689,7 @@ check_disk_space() {
   # Available space in KB. -P forces single-line POSIX output so a long, wrapped
   # device name cannot push the Available column onto its own line; awk END reads
   # the (only) data row's 4th field.
-  available_space=$(df -Pk "$dir" 2>/dev/null | awk 'END {print $4}') || available_space=0
+  available_space=$(df -Pk -- "$dir" 2>/dev/null | awk 'END {print $4}') || available_space=0
   [[ $available_space =~ ^[0-9]+$ ]] || available_space=0
 
   ((available_space >= required_space)) || return 1
@@ -816,6 +810,37 @@ _emit_diff_header() {
   fi
 }
 
+# _select_by_patterns: List paths under a directory matching --files patterns
+# Enumerates via rsync's own filter engine with the SAME --include/--exclude
+# arguments the restore path uses, so a preview can never drift from what a
+# selective restore actually transfers. (find -path "*PATTERN*" matched
+# substrings of the whole path, so '*.js' wrongly selected app.json and
+# notes.js.bak.) Directories appear with a trailing slash; callers filter with
+# a -f test.
+# Args: $1 - name of caller array to receive relative paths (nameref)
+#       $2 - directory to enumerate
+#       $3+ - file patterns
+# Returns: 0 always; the array is left empty if mktemp or rsync fails
+# Globals: SCRATCH_DIR (set then cleared, so _cleanup reclaims it on signal)
+_select_by_patterns() {
+  local -n _sel=$1
+  local -- dir=$2
+  local -- pat
+  local -a inc_args=('--include=*/')
+  for pat in "${@:3}"; do inc_args+=("--include=$pat"); done
+
+  _sel=()
+  # Dry-run against an empty scratch dir so every matching file is itemized
+  # (dry-running against the populated target would hide identical files).
+  SCRATCH_DIR=$(mktemp -d 2>/dev/null) || SCRATCH_DIR=''
+  [[ -n $SCRATCH_DIR ]] || return 0
+  mapfile -t _sel < <(
+    rsync -rn --out-format='%n' "${inc_args[@]}" --exclude='*' \
+      "$dir"/ "$SCRATCH_DIR"/ 2>/dev/null | sort -u)
+  rm -rf -- "$SCRATCH_DIR"
+  SCRATCH_DIR=''
+}
+
 # compare_files: Compare current files with checkpoint files and show differences
 # Uses best available diff tool (delta, colordiff, or standard diff)
 # Supports pattern filtering to compare only specific files
@@ -830,7 +855,6 @@ compare_files() {
   local -a diff_opts
   local -- diff_name='diff'
 
-  # Ensure source and checkpoint directories exist
   if [[ ! -d $source_dir ]]; then
     error "Source directory does not exist ${source_dir@Q}"
     return 1
@@ -841,10 +865,8 @@ compare_files() {
     return 1
   fi
 
-  # Find the best diff tool available
   _detect_diff_tool diff_tool diff_opts diff_name || return 1
 
-  # Display header information with enhanced formatting
   {
     vecho "$BOLD==============================================$NC"
     vecho "${BOLD}Comparing current files in:$NC $CYAN$source_dir$NC"
@@ -860,32 +882,15 @@ compare_files() {
   local -i checkpoint_only_files=0
   local -- pattern rel_path source_file checkpoint_file
 
-  # If specific file patterns are provided, compare only those
   if ((${#file_patterns[@]})); then
     vecho "${BOLD}Comparing specific files/patterns$NC"
 
-    # Enumerate exactly the files a selective restore would transfer, using
-    # rsync's own filter engine with the SAME --include/--exclude arguments the
-    # restore path uses. This guarantees the preview cannot drift from what
-    # restore actually does. (The old find -path "*PATTERN*" matched substrings
-    # of the whole path, so '*.js' wrongly previewed app.json / notes.js.bak.)
-    local -a inc_args=('--include=*/')
     for pattern in "${file_patterns[@]}"; do
       vecho "${BOLD}Comparing pattern:$NC $YELLOW$pattern$NC"
-      inc_args+=("--include=$pattern")
     done
 
-    # Dry-run against an empty scratch dir so every matching file is itemized
-    # (dry-running against the populated target would hide identical files).
-    local -- scratch=''
-    scratch=$(mktemp -d 2>/dev/null) || scratch=''
     local -a selected=()
-    if [[ -n $scratch ]]; then
-      mapfile -t selected < <(
-        rsync -rn --out-format='%n' "${inc_args[@]}" --exclude='*' \
-          "$checkpoint_dir"/ "$scratch"/ 2>/dev/null | sort -u)
-      rm -rf "$scratch"
-    fi
+    _select_by_patterns selected "$checkpoint_dir" "${file_patterns[@]}"
 
     for rel_path in "${selected[@]}"; do
       [[ -n $rel_path ]] || continue
@@ -895,7 +900,7 @@ compare_files() {
       source_file="$source_dir/$rel_path"
 
       if [[ -f $source_file ]]; then
-        if cmp -s "$source_file" "$checkpoint_file"; then
+        if cmp -s -- "$source_file" "$checkpoint_file"; then
           identical_files+=1
           vecho "${GREEN}Identical file:$NC $rel_path"
         else
@@ -915,22 +920,16 @@ compare_files() {
       fi
     done
   else
-    # Compare all files
     vecho "${BOLD}Comparing all files$NC"
 
-    # First find all files in checkpoint and compare with source
     while IFS= read -r checkpoint_file; do
-      # Get relative path
       rel_path="${checkpoint_file#"$checkpoint_dir"/}"
-      # Skip files in excluded directories
       _should_skip "$rel_path" && continue
 
-      # Corresponding file in source
       source_file="$source_dir"/"$rel_path"
 
       if [[ -f $source_file ]]; then
-        # Both files exist, compare them
-        if cmp -s "$source_file" "$checkpoint_file"; then
+        if cmp -s -- "$source_file" "$checkpoint_file"; then
           identical_files+=1
           vecho "${GREEN}Identical file:$NC $rel_path"
         else
@@ -950,14 +949,10 @@ compare_files() {
       fi
     done < <(find "$checkpoint_dir" -type f 2>/dev/null | sort)
 
-    # Then find files in source that aren't in the checkpoint
     while IFS= read -r source_file; do
-      # Get relative path
       rel_path="${source_file#"$source_dir"/}"
-      # Skip files in excluded directories
       _should_skip "$rel_path" && continue
 
-      # Corresponding file in checkpoint
       checkpoint_file="$checkpoint_dir"/"$rel_path"
 
       if [[ ! -f $checkpoint_file ]]; then
@@ -968,7 +963,6 @@ compare_files() {
     done < <(find "$source_dir" -type f 2>/dev/null | sort)
   fi
 
-  # Display summary statistics
   {
     vecho "$BOLD==============================================$NC"
     vecho "${BOLD}Comparison Summary:$NC"
@@ -997,10 +991,8 @@ compare_checkpoints() {
   local -a diff_opts
   local -- diff_name='diff'
 
-  # Find the best diff tool available
   _detect_diff_tool diff_tool diff_opts diff_name || return 1
 
-  # Display header information with enhanced formatting
   {
     vecho "$BOLD==============================================$NC"
     vecho "${BOLD}Comparing checkpoints:$NC"
@@ -1018,72 +1010,71 @@ compare_checkpoints() {
 
   local -- pattern rel_path first_file second_file
 
-  # If specific file patterns are provided, compare only those
   if ((${#file_patterns[@]})); then
     vecho "${BOLD}Comparing specific files/patterns$NC"
 
     for pattern in "${file_patterns[@]}"; do
       vecho "${BOLD}Comparing pattern:$NC $YELLOW$pattern$NC"
-      # Find files matching pattern in first checkpoint
-      while IFS= read -r first_file; do
-        # Get relative path
-        rel_path="${first_file#"$first_checkpoint"/}"
-        # Corresponding file in second checkpoint
-        second_file="$second_checkpoint/$rel_path"
+    done
 
-        if [[ -f $second_file ]]; then
-          # Both files exist, check if they're identical
-          if cmp -s "$first_file" "$second_file"; then
-            identical_files+=1
-            vecho "${GREEN}Identical file:$NC $rel_path"
-          else
-            different_files+=1
-            vecho "$BOLD${YELLOW}File differs:$NC $rel_path"
-            # Full content diff only on --detailed (mirrors the all-files branch).
-            if ((detailed)); then
-              vecho "$BOLD---------------------------------------------------$NC"
-              "$diff_tool" "${diff_opts[@]}" "$first_file" "$second_file" ||:
-              echo
-            fi
-          fi
+    # Both sides are enumerated through the same filter engine restore uses, so
+    # --compare-with --files agrees with --diff --files and with what a
+    # selective restore would move.
+    local -a first_sel=() second_sel=()
+    _select_by_patterns first_sel "$first_checkpoint" "${file_patterns[@]}"
+    _select_by_patterns second_sel "$second_checkpoint" "${file_patterns[@]}"
+
+    for rel_path in "${first_sel[@]}"; do
+      [[ -n $rel_path ]] || continue
+      first_file="$first_checkpoint/$rel_path"
+      # rsync lists directories (trailing /) too; only compare regular files.
+      [[ -f $first_file ]] || continue
+      second_file="$second_checkpoint/$rel_path"
+
+      if [[ -f $second_file ]]; then
+        if cmp -s -- "$first_file" "$second_file"; then
+          identical_files+=1
+          vecho "${GREEN}Identical file:$NC $rel_path"
         else
-          first_only_files+=1
-          vecho "${YELLOW}File exists only in first checkpoint:$NC $rel_path"
-          echo
+          different_files+=1
+          vecho "$BOLD${YELLOW}File differs:$NC $rel_path"
+          # Full content diff only on --detailed (mirrors the all-files branch).
+          if ((detailed)); then
+            vecho "$BOLD---------------------------------------------------$NC"
+            "$diff_tool" "${diff_opts[@]}" "$first_file" "$second_file" ||:
+            echo
+          fi
         fi
-      done < <(find "$first_checkpoint" -type f -path "*$pattern*" | sort)
+      else
+        first_only_files+=1
+        vecho "${YELLOW}File exists only in first checkpoint:$NC $rel_path"
+        echo
+      fi
+    done
 
-      # Also check for files in second checkpoint that aren't in the first
-      while IFS= read -r second_file; do
-        # Get relative path
-        rel_path="${second_file#"$second_checkpoint"/}"
-        # Corresponding file in first checkpoint
-        first_file="$first_checkpoint"/"$rel_path"
+    for rel_path in "${second_sel[@]}"; do
+      [[ -n $rel_path ]] || continue
+      second_file="$second_checkpoint/$rel_path"
+      [[ -f $second_file ]] || continue
+      first_file="$first_checkpoint/$rel_path"
 
-        if [[ ! -f $first_file ]]; then
-          second_only_files+=1
-          vecho "${CYAN}File exists only in second checkpoint:$NC $rel_path"
-          echo
-        fi
-      done < <(find "$second_checkpoint" -type f -path "*$pattern*" | sort)
+      if [[ ! -f $first_file ]]; then
+        second_only_files+=1
+        vecho "${CYAN}File exists only in second checkpoint:$NC $rel_path"
+        echo
+      fi
     done
   else
-    # Compare all files
     vecho "${BOLD}Comparing all files$NC"
 
-    # First find all files in first checkpoint and compare with second
     while IFS= read -r first_file; do
-      # Get relative path
       rel_path="${first_file#"$first_checkpoint"/}"
-      # Skip files in excluded directories
       _should_skip "$rel_path" && continue
 
-      # Corresponding file in second checkpoint
       second_file="$second_checkpoint"/"$rel_path"
 
       if [[ -f $second_file ]]; then
-        # Both files exist, compare them
-        if cmp -s "$first_file" "$second_file"; then
+        if cmp -s -- "$first_file" "$second_file"; then
           identical_files+=1
           vecho "${GREEN}Identical file:$NC $rel_path"
         else
@@ -1102,14 +1093,10 @@ compare_checkpoints() {
       fi
     done < <(find "$first_checkpoint" -type f | sort)
 
-    # Then find files in second checkpoint that aren't in the first
     while IFS= read -r second_file; do
-      # Get relative path
       rel_path="${second_file#"$second_checkpoint"/}"
-      # Skip files in excluded directories
       _should_skip "$rel_path" && continue
 
-      # Corresponding file in first checkpoint
       first_file="$first_checkpoint/$rel_path"
 
       if [[ ! -f $first_file ]]; then
@@ -1120,7 +1107,6 @@ compare_checkpoints() {
     done < <(find "$second_checkpoint" -type f | sort)
   fi
 
-  # Display summary statistics
   {
     vecho "$BOLD==============================================$NC"
     vecho "${BOLD}Comparison Summary:$NC"
@@ -1131,19 +1117,15 @@ compare_checkpoints() {
     vecho "$BOLD==============================================$NC"
   }
 
-  # Print a detailed list of all different files if requested
   if ((different_files && detailed)); then
     vecho "${BOLD}List of all files with differences:$NC"
     while IFS= read -r first_file; do
-      # Get relative path
       rel_path="${first_file#"$first_checkpoint"/}"
-      # Skip files in excluded directories
       _should_skip "$rel_path" && continue
 
-      # Corresponding file in second checkpoint
       second_file="$second_checkpoint"/"$rel_path"
 
-      if [[ -f $second_file ]] && ! cmp -s "$first_file" "$second_file"; then
+      if [[ -f $second_file ]] && ! cmp -s -- "$first_file" "$second_file"; then
         vecho "  $YELLOW$rel_path$NC"
       fi
     done < <(find "$first_checkpoint" -type f 2>/dev/null | sort)
@@ -1174,10 +1156,8 @@ restore_backup() {
   local -i diff_mode=$5       # Flag for diff mode (1 = show differences)
   local -a file_patterns=("${@:6}") # Specific files/patterns to restore
 
-  # Configure rsync options
   local -a rsync_opts=(-a -l)
 
-  # Add options based on settings
   if ((dry_run)); then
     rsync_opts+=(-n)  # Dry run mode
   fi
@@ -1188,7 +1168,6 @@ restore_backup() {
     rsync_opts+=(-v --stats)
   fi
 
-  # Find checkpoint directory
   local -- cp_path
   cp_path=$(_resolve_checkpoint "$backup_dir" "$source_cp" "Checkpoint")
   if [[ -z $source_cp ]]; then
@@ -1232,15 +1211,12 @@ restore_backup() {
       die 24 "Refusing to overwrite ${target_dir@Q} in a non-interactive context." \
              'Set CHECKPOINT_AUTO_CONFIRM=1 to proceed, or use --dry-run to preview.'
     else
-      # Interactive prompt with timeout
       local -- response=''
       local -i timeout_secs=30
 
-      # Inform user about timeout
       >&2 printf 'This may overwrite existing files. Continue? [y/N] '
       >&2 echo "(Automatically answering 'N' in $timeout_secs seconds)"
 
-      # Set up timeout reading using read with -t option
       if ! read -r -t "$timeout_secs" response; then
         >&2 printf '\nPrompt timed out after %d seconds.\n' "$timeout_secs"
         die 24 'Restoration cancelled due to timeout'
@@ -1252,16 +1228,14 @@ restore_backup() {
     fi
   fi
 
-  # Create target directory if it doesn't exist
   if [[ ! -d $target_dir ]]; then
     if ((!dry_run)); then
-      mkdir -p "$target_dir" || die 1 "Failed to create target directory ${target_dir@Q}"
+      mkdir -p -- "$target_dir" || die 1 "Failed to create target directory ${target_dir@Q}"
     else
       info "[DRY-RUN] Would create directory ${target_dir@Q}"
     fi
   fi
 
-  # Display restoration information
   info "Restoring from checkpoint: ${cp_path##*/}"
   info "Target directory ${target_dir@Q}"
   if ((dry_run)); then
@@ -1284,11 +1258,9 @@ restore_backup() {
       include_args+=("--include=$pattern")
     done
 
-    # Exclude everything else
     rsync_output=$(rsync "${rsync_opts[@]}" "${include_args[@]}" \
       --exclude='*' "$cp_path"/ "$target_dir"/ 2>&1) || rsync_rc=$?
   else
-    # Full restoration
     rsync_output=$(rsync "${rsync_opts[@]}" "$cp_path"/ "$target_dir"/ 2>&1) || rsync_rc=$?
   fi
   ((rsync_rc == 0)) || die 1 'Restoration failed'
@@ -1296,16 +1268,14 @@ restore_backup() {
   # Re-emit captured rsync output (status stream) so verbose runs still see it.
   [[ -z $rsync_output ]] || >&2 printf '%s\n' "$rsync_output"
 
-  # If not a dry run, set permissions on the target directory
   if ((!dry_run)); then
-    # Get owner/group of original backup
     local -- cp_user cp_group
     read -r cp_user cp_group < <(get_owner_info "$cp_path")
 
     # Try to set the same ownership on the target
     # This may fail if the current user doesn't have permission
     if ((EUID == 0)); then
-      chown "$cp_user:$cp_group" "$target_dir" 2>/dev/null \
+      chown "$cp_user:$cp_group" -- "$target_dir" 2>/dev/null \
         || error "Failed to set ownership on ${target_dir@Q}"
     else
       # Always print this message for non-root users, regardless of VERBOSE mode
@@ -1315,10 +1285,17 @@ restore_backup() {
     # Report completion with the true transferred-file count, parsed from the
     # rsync --stats summary (guarded; defaults to 0 on any parse failure).
     if ((VERBOSE)); then
+      # rsync comma-groups --stats counts ("1,500") irrespective of LC_ALL, so the
+      # digits must be taken from the whole value: a first-run-of-digits match
+      # (grep -oE '[0-9]+' | tail -n1) split '1,500' and reported 500, which also
+      # made a 1000-file selective restore trip the "nothing matched" warning.
+      local -- count_raw=''
+      count_raw=$(grep -m1 'Number of regular files transferred:' <<<"$rsync_output") \
+        || count_raw=''
+      count_raw=${count_raw##*: }
+      count_raw=${count_raw//[^0-9]/}
       local -i file_count=0
-      file_count=$(grep -m1 'Number of regular files transferred:' <<<"$rsync_output" \
-        | grep -oE '[0-9]+' | tail -n1) || file_count=0
-      [[ $file_count =~ ^[0-9]+$ ]] || file_count=0
+      [[ -z $count_raw ]] || file_count=$count_raw
       info "Restoration completed successfully ($file_count files)"
       # A selective restore that moved nothing almost always means the
       # pattern(s) matched no files in the checkpoint — surface that.
@@ -1351,19 +1328,16 @@ prune_backups() {
   local -i pruned_count=0 i
   local -a old_backups=()
 
-  # Check if both keep_count and age_days are 0
   if ((!keep_count && !age_days)); then
     info 'No pruning criteria specified, skipping backup pruning.'
     return 0
   fi
 
-  # Ensure backup directory exists
   if [[ ! -d $backup_dir ]]; then
     error "Backup directory ${backup_dir@Q} does not exist."
     return 1
   fi
 
-  # Count existing backups
   local -i total_backups
   total_backups=$(find "$backup_dir" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | wc -l) || total_backups=0
 
@@ -1378,19 +1352,16 @@ prune_backups() {
   if ((keep_count)); then
     info "Pruning backups by count, keeping $keep_count most recent."
 
-    # Determine which backups to remove
     if ((total_backups > keep_count)); then
       local -i backups_to_remove=$((total_backups - keep_count))
       info "Will remove $backups_to_remove oldest backups."
 
-      # Get list of backups sorted by timestamp (oldest first)
       mapfile -t old_backups < <(find "$backup_dir" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | sort)
 
-      # Remove the oldest backups up to the limit
       for ((i=0; i<backups_to_remove; i+=1)); do
         if [[ -d ${old_backups[$i]} ]]; then
           info "Removing backup: ${old_backups[$i]##*/}"
-          rm -rf "${old_backups[$i]}" || { error "Failed to remove backup ${old_backups[$i]@Q}"; return 1; }
+          rm -rf -- "${old_backups[$i]}" || { error "Failed to remove backup ${old_backups[$i]@Q}"; return 1; }
           pruned_count+=1
         fi
       done
@@ -1403,25 +1374,19 @@ prune_backups() {
   if ((age_days)); then
     info "Pruning backups by age, keeping backups newer than $age_days days."
 
-    # Get current timestamp
-    local -i current_time
-    current_time=$(date +%s)
+    local -i current_time=$EPOCHSECONDS
     local -i cutoff_time=$((current_time - (age_days * 86400)))  # 86400 seconds per day
 
-    # Find and remove backups older than the specified age
     local -- backup_name
     local -- backup_date  # YYYYMMDD
     local -- backup_time  # HHMMSS
     local -- formatted_date
     local -i backup_timestamp=0
     while IFS= read -r backup; do
-      # Extract timestamp from directory name
       backup_name=${backup##*/}
-      # Convert YYYYMMDD_HHMMSS format to timestamp
       backup_date=${backup_name:0:8}  # YYYYMMDD
       backup_time=${backup_name:9:6}  # HHMMSS
 
-      # Convert to format that date can parse
       formatted_date="${backup_date:0:4}-${backup_date:4:2}-${backup_date:6:2}"
       formatted_date+=" ${backup_time:0:2}:${backup_time:2:2}:${backup_time:4:2}"
 
@@ -1430,16 +1395,14 @@ prune_backups() {
         continue
       }
 
-      # Check if backup is older than cutoff
       if ((backup_timestamp < cutoff_time)); then
         info "Removing old backup: $backup_name (older than $age_days days)"
-        rm -rf "$backup" || { error "Failed to remove backup ${backup@Q}"; return 1; }
+        rm -rf -- "$backup" || { error "Failed to remove backup ${backup@Q}"; return 1; }
         pruned_count+=1
       fi
     done < <(find "$backup_dir" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN")
   fi
 
-  # Report results
   info "Pruning completed: removed $pruned_count backups."
   return 0
 }
@@ -1452,7 +1415,6 @@ prune_backups() {
 main() {
   local -- user='' group='' fullbackup_dir='' rel_exclude='' pattern
 
-  # Parse command-line arguments
   while (($#)); do case $1 in
     -d|--backup-dir)
                   noarg "$@"; shift
@@ -1555,7 +1517,6 @@ main() {
            CROSS_MOUNTS USE_LOCKING LOCK_TIMEOUT FORCE_UNLOCK \
            COMPARE_MODE COMPARE_DETAILED LIST_MODE
 
-  # Verify rsync present
   command -v rsync >/dev/null || die 18 'rsync required: apt install rsync'
 
   # Calculate timestamp at backup time, not script start time
@@ -1563,16 +1524,12 @@ main() {
   datestamp=$(isodate)
 
   [[ -n $SOURCE_DIR ]] || SOURCE_DIR="$PWD"
-  # Handle path portably using a single canonical path resolution function
   SOURCE_DIR=$(get_canonical_path "$SOURCE_DIR")
   [[ -d $SOURCE_DIR ]] || die 3 "No such directory ${SOURCE_DIR@Q}"
 
-  # Get owner info portably
   read -r user group < <(get_owner_info "$SOURCE_DIR")
 
-  # Use smart default backup directory based on user privileges
   [[ -n $BACKUP_DIR ]] || BACKUP_DIR=$(get_default_backup_dir "$SOURCE_DIR")
-  # Handle path portably using the same function
   BACKUP_DIR=$(get_canonical_path "$BACKUP_DIR")
 
   # Freeze resolved path configuration
@@ -1584,9 +1541,7 @@ main() {
     info 'Operating in no-sudo mode'
   fi
 
-  # Check if we can access the backup directory
   if ! check_dir_access "$BACKUP_DIR"; then
-    # Directory is not accessible with current permissions
     if ((NO_SUDO)); then
       die 13 "Cannot access backup directory ${BACKUP_DIR@Q} and --no-sudo option is set"
     elif ! is_root_or_sudo; then
@@ -1595,13 +1550,11 @@ main() {
     fi
   fi
 
-  # Create backup directory if it doesn't exist
   if [[ ! -d $BACKUP_DIR ]]; then
     # Only prompt if in VERBOSE mode, otherwise create automatically
     if ((VERBOSE)); then
       error "No such directory ${BACKUP_DIR@Q}"
 
-      # Check if we're in a non-interactive environment or if CHECKPOINT_AUTO_CONFIRM is set
       local -- confirm_reply=''
       local -i timeout_secs=30
       if [[ ! -t 0 || -n "${CHECKPOINT_AUTO_CONFIRM:-}" ]]; then
@@ -1609,13 +1562,9 @@ main() {
              'or CHECKPOINT_AUTO_CONFIRM is set'
         confirm_reply=y
       else
-        # Interactive prompt with timeout
-
-        # Inform user about timeout
         >&2 printf 'Create backup dir %s? [y/n] ' "${BACKUP_DIR@Q}"
         >&2 echo "(Automatically answering 'n' in $timeout_secs seconds)"
 
-        # Set up timeout reading
         if ! read -r -t "$timeout_secs" confirm_reply; then
           >&2 printf '\nPrompt timed out after %d seconds.\n' "$timeout_secs"
           die 24 'Directory creation cancelled due to timeout'
@@ -1624,12 +1573,11 @@ main() {
 
       [[ $confirm_reply == 'y' ]] || return 0
     fi
-    mkdir -p "$BACKUP_DIR" || die 1 "Could not create directory ${BACKUP_DIR@Q}"
+    mkdir -p -- "$BACKUP_DIR" || die 1 "Could not create directory ${BACKUP_DIR@Q}"
 
-    # Only set ownership and sticky bit if we have privileges
     if is_root_or_sudo; then
-      chown "$user:$group" "$BACKUP_DIR" || error "Failed to set ownership on ${BACKUP_DIR@Q}"
-      chmod +t "$BACKUP_DIR" || error "Failed to set sticky bit on ${BACKUP_DIR@Q}"
+      chown "$user:$group" -- "$BACKUP_DIR" || error "Failed to set ownership on ${BACKUP_DIR@Q}"
+      chmod +t -- "$BACKUP_DIR" || error "Failed to set sticky bit on ${BACKUP_DIR@Q}"
     else
       info 'Running as non-root: backup directory will retain current user ownership'
     fi
@@ -1643,7 +1591,6 @@ main() {
     local -- second_checkpoint
     second_checkpoint=$(_resolve_checkpoint "$BACKUP_DIR" "$COMPARE_SOURCE" "Second checkpoint")
 
-    # Perform checkpoint comparison
     info 'Comparing checkpoints:'
     info "First:  ${first_checkpoint##*/}"
     info "Second: ${second_checkpoint##*/}"
@@ -1662,22 +1609,18 @@ main() {
         || die 16 "Failed to acquire lock for backup directory ${BACKUP_DIR@Q}"
     fi
 
-    # Set default target directory if not specified
     [[ -n $RESTORE_TARGET ]] || RESTORE_TARGET=$SOURCE_DIR
     RESTORE_TARGET=$(get_canonical_path "$RESTORE_TARGET")
 
-    # Perform restore operation
     restore_backup "$BACKUP_DIR" "$RESTORE_SOURCE" "$RESTORE_TARGET" "$DRY_RUN" "$DIFF_MODE" "${RESTORE_FILES[@]}"
     return 0
   fi
 
-  # If in list mode, list the checkpoints and exit
   if ((LIST_MODE)); then
     if [[ -d $BACKUP_DIR ]]; then
       vecho "Checkpoints for ${SOURCE_DIR@Q} in ${BACKUP_DIR@Q}:"
       vecho '----------------------------------------'
 
-      # Initially empty total size
       local -- total_size=0K
       local -i total_entries=0
       local -i max_length=30  # Default minimum width
@@ -1687,7 +1630,6 @@ main() {
       mapfile -t checkpoints < <(find "$BACKUP_DIR" -maxdepth 1 -type d -name "$TIMESTAMP_PATTERN" | sort -r)
       total_entries=${#checkpoints[@]}
 
-      # Find the longest name to determine column width
       local -- cp_name checkpoint
       local -i len
       for checkpoint in "${checkpoints[@]}"; do
@@ -1696,7 +1638,6 @@ main() {
         ((len <= max_length)) || max_length=$len
       done
 
-      # Add padding
       max_length=$((max_length + 2))
 
       # Format and display each checkpoint (single du pass)
@@ -1704,7 +1645,7 @@ main() {
       local -- size
       for checkpoint in "${checkpoints[@]}"; do
         # Guard du: one unreadable checkpoint must not abort --list under errexit.
-        dir_bytes=$(du -sk "$checkpoint" 2>/dev/null | cut -f1) || dir_bytes=0
+        dir_bytes=$(du -sk -- "$checkpoint" 2>/dev/null | cut -f1) || dir_bytes=0
         [[ $dir_bytes =~ ^[0-9]+$ ]] || dir_bytes=0
         total_bytes+=$dir_bytes
         cp_name=${checkpoint##*/}
@@ -1719,11 +1660,9 @@ main() {
         printf '%-*s %7s\n' "$max_length" "$cp_name" "$size"
       done
 
-      # If no checkpoints found
       if ((!total_entries)); then
         info 'No checkpoints found.'
       else
-        # Convert total to human readable
         if (( total_bytes >= 1048576 )); then
           total_size="$((total_bytes / 1024 / 1024))G"
         elif (( total_bytes >= 1024 )); then
@@ -1779,18 +1718,16 @@ main() {
 
   # Create temporary directory for atomic backup operation
   # Use .tmp prefix to clearly mark as temporary and exclude from listings
-  TEMP_BACKUP_DIR=$(mktemp -d "$BACKUP_DIR"/.tmp.XXXXXX) || die 1 'Failed to create temp dir'
+  TEMP_BACKUP_DIR=$(mktemp -d -- "$BACKUP_DIR"/.tmp.XXXXXX) || die 1 'Failed to create temp dir'
 
-  # Show progress based on VERBOSE setting
   info "Creating checkpoint backup ${fullbackup_dir@Q}"
 
   # Set ownership on temp directory only if we have privileges
   if is_root_or_sudo; then
-    chown "$user:$group" "$TEMP_BACKUP_DIR" \
+    chown "$user:$group" -- "$TEMP_BACKUP_DIR" \
       || error "Failed to set ownership on ${TEMP_BACKUP_DIR@Q}"
   fi
 
-  # Get relative path from source to backup dir for proper exclusion
   rel_exclude=$(get_relative_path "$SOURCE_DIR" "$BACKUP_DIR")
 
   # Define rsync options (archive, symlinks, progress, one-file-system default,
@@ -1802,7 +1739,6 @@ main() {
     info "Hardlinking unchanged files against ${lastbackup##*/}"
   fi
 
-  # Build the rsync command with all exclusion patterns
   local -a exclusions=(
     --exclude="$rel_exclude"/
     --exclude=.gudang/
@@ -1813,14 +1749,12 @@ main() {
     '--exclude=*~'
   )
 
-  # Add user-defined exclusion patterns
   for pattern in "${EXCLUDE_PATTERNS[@]}"; do
     exclusions+=("--exclude=$pattern")
   done
 
-  # Execute rsync to temporary directory with error handling
   if ! rsync "${rsync_opts[@]}" "$SOURCE_DIR"/ "$TEMP_BACKUP_DIR"/ "${exclusions[@]}"; then
-    rm -rf "$TEMP_BACKUP_DIR"
+    rm -rf -- "$TEMP_BACKUP_DIR"
     die 5 'Rsync backup failed'
   fi
 
@@ -1840,34 +1774,28 @@ main() {
   # All operations successful - atomically rename temp directory to final name.
   # -T treats the destination as a normal name, so a residual collision fails
   # loudly instead of nesting the temp dir inside it.
-  if ! mv -T "$TEMP_BACKUP_DIR" "$fullbackup_dir"; then
-    # If rename fails, try to clean up
-    rm -rf "$TEMP_BACKUP_DIR"
+  if ! mv -T -- "$TEMP_BACKUP_DIR" "$fullbackup_dir"; then
+    rm -rf -- "$TEMP_BACKUP_DIR"
     die 5 'Failed to finalize backup (atomic rename failed)'
   fi
 
-  # Clear TEMP_BACKUP_DIR since it's been successfully renamed
   TEMP_BACKUP_DIR=''
 
-  # Prune old backups if requested
   if ((KEEP_COUNT || AGE_DAYS)); then
     prune_backups "$BACKUP_DIR" "$KEEP_COUNT" "$AGE_DAYS"
   fi
 
-  # Report backup usage with improved error handling - but only if VERBOSE
   if ((VERBOSE)); then
     local -i numbackups=0
     numbackups=$(find "$BACKUP_DIR"/ -maxdepth 1 \
       -type d -name "$TIMESTAMP_PATTERN" | wc -l) || numbackups=0
 
-    # Get disk usage in a portable way
     local -- usage=''
-    usage=$(du -sh "$BACKUP_DIR"/ 2>/dev/null | awk '{print $1}') || usage='unknown'
+    usage=$(du -sh -- "$BACKUP_DIR"/ 2>/dev/null | awk '{print $1}') || usage='unknown'
 
     info "$numbackups backups in ${BACKUP_DIR@Q} ($usage)"
     success "Backup completed to ${fullbackup_dir@Q}"
   else
-    # In quiet mode, just print the backup path
     echo "$fullbackup_dir"
   fi
 

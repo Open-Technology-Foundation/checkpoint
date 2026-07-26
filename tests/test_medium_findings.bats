@@ -9,6 +9,8 @@
 #   M3. Restore overwrite-confirmation skipped for dotfile-only targets
 #   M4. Manpage version does not match the script version
 #   M5. Manpage DESCRIPTION wrongly claims .gudang is the default storage
+#   M6. --stats file count mis-parsed when rsync comma-groups the number
+#   M7. --compare-with --files used find -path substring matching
 
 setup() {
   TEST_DIR="$( cd "$( dirname "$BATS_TEST_FILENAME" )" >/dev/null 2>&1 && pwd )"
@@ -222,6 +224,74 @@ count_backups() {
   # The suffix sanitizer permits '-', so '-tag' becomes the '_-tag' suffix; the
   # finding is that the dash-leading value is ACCEPTED (not rejected by noarg).
   [[ "${output##*/}" == *_-tag ]]
+}
+
+# M6 ----------------------------------------------------------------------
+# rsync --stats comma-groups its counts ("1,500") regardless of LC_ALL. The
+# unpatched parser took the LAST run of digits (grep -oE '[0-9]+' | tail -n1),
+# so a 1500-file restore reported 500. At exactly 1000 files the parse yielded
+# 0, which additionally tripped the "no files matched" warning on a restore
+# that had in fact moved every file.
+@test "MED#11: restore file count is correct above the comma-grouping threshold" {
+  local -i n=1200
+  local -i i
+  for ((i=0; i<n; i+=1)); do printf 'x\n' > "$TEST_SOURCE_DIR/gen$i.dat"; done
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id="${output##*/}"
+
+  local restore_dir="$TEST_TEMP_DIR/restore-count"
+  mkdir -p "$restore_dir"
+
+  CHECKPOINT_AUTO_CONFIRM=1 run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --restore \
+    --from "$id" --to "$restore_dir" -v
+  [ "$status" -eq 0 ]
+
+  # The reported count must be the real transferred total, not a comma fragment.
+  local reported
+  reported=$(grep -oE 'Restoration completed successfully \([0-9]+ files\)' <<< "$output" \
+    | grep -oE '[0-9]+')
+  [ -n "$reported" ]
+  # n data files + file1.txt + file2.txt
+  [ "$reported" -eq $((n + 2)) ]
+
+  # And a full restore must never emit the selective-pattern warning.
+  run grep -q 'No files matched' <<< "$output"
+  [ "$status" -ne 0 ]
+}
+
+# M7 ----------------------------------------------------------------------
+# --compare-with --files enumerated with find -path "*PATTERN*", which matches
+# substrings of the WHOLE path: '*.js' wrongly selected app.json and
+# notes.js.bak. compare_files was fixed to use rsync's filter engine (MED#7);
+# compare_checkpoints kept the old behaviour, so the two viewers disagreed.
+@test "MED#12: --compare-with --files '*.js' selects the same set as --diff --files" {
+  printf 'a1\n' > "$TEST_SOURCE_DIR/app.js"
+  printf 'b1\n' > "$TEST_SOURCE_DIR/app.json"
+  printf 'c1\n' > "$TEST_SOURCE_DIR/notes.js.bak"
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id1="${output##*/}"
+
+  # Diverge all three so any *selected* file would be reported as differing.
+  sleep 1
+  printf 'a2\n' > "$TEST_SOURCE_DIR/app.js"
+  printf 'b2\n' > "$TEST_SOURCE_DIR/app.json"
+  printf 'c2\n' > "$TEST_SOURCE_DIR/notes.js.bak"
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" -q "$TEST_SOURCE_DIR"
+  [ "$status" -eq 0 ]
+  local id2="${output##*/}"
+
+  run "$CHECKPOINT" -d "$TEST_BACKUP_DIR" --from "$id1" --compare-with "$id2" \
+    --files '*.js' -v
+  [ "$status" -eq 0 ]
+
+  grep -q 'app\.js' <<< "$output"        # the matching file IS compared
+  run grep -q 'json' <<< "$output"       # app.json must NOT be compared
+  [ "$status" -ne 0 ]
+  run grep -q '\.bak' <<< "$output"      # notes.js.bak must NOT be compared
+  [ "$status" -ne 0 ]
 }
 
 #fin

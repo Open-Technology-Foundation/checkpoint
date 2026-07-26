@@ -439,9 +439,40 @@ This project is licensed under the GPL-3.0 License - see the [LICENSE](LICENSE) 
 
 ## Version
 
-Current version: **1.9.0**
+Current version: **1.9.1**
 
 ### Recent Features
+
+#### v1.9.1 - Selective-pattern correctness and BCS hardening
+
+**Two behavioural fixes:**
+
+- **`--compare-with --files` now selects the same files as `--diff --files`.**
+  Checkpoint-to-checkpoint comparison still enumerated with
+  `find -path "*PATTERN*"`, which matches substrings of the *whole path*: a
+  `--files '*.js'` comparison also pulled in `app.json` and `notes.js.bak`. Both
+  viewers now share one `_select_by_patterns()` helper that enumerates through
+  rsync's own filter engine using the same `--include`/`--exclude` arguments a
+  selective restore uses, so preview and restore cannot disagree.
+- **Restore file count is correct above 999 files.** `rsync --stats`
+  comma-groups its counts (`1,500`) irrespective of locale, and the parser took
+  the last run of digits — reporting `500` for a 1500-file restore. At exactly
+  1000 files it parsed as `0`, which additionally triggered the spurious
+  "No files matched the requested pattern(s)" warning on a restore that had in
+  fact moved everything.
+
+**Robustness:**
+
+- **Temporary scratch directory is now reclaimed on interrupt.** The scratch
+  directory used to enumerate `--files` patterns was function-local and
+  therefore invisible to the `EXIT`/`SIGINT` cleanup trap; a signal delivered
+  during enumeration leaked it into `/tmp`.
+
+**Standards compliance** (no behavioural change): `--` separators before all
+variable-derived pathname operands (BCS1005), `$EPOCHSECONDS` and
+`printf '%(…)T'` in place of `date(1)` forks (BCS1213), `||:` for `|| true`
+(BCS0606), and removal of ~110 comments that merely restated the following
+statement (BCS1202). ShellCheck-clean; 97 tests passing.
 
 #### v1.9.0 - Incremental backups via `rsync --link-dest`
 
