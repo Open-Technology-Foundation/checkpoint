@@ -3,7 +3,7 @@
 # checkpoint.bash_completion - Bash completion for checkpoint utility
 #
 # Installation:
-#   System-wide: sudo cp checkpoint.bash_completion /usr/share/bash-completion/completions/checkpoint
+#   System-wide: sudo make install   (installs to /etc/bash_completion.d/checkpoint)
 #   User-only:   cp checkpoint.bash_completion ~/.local/share/bash-completion/completions/checkpoint
 #
 # Or source directly: source checkpoint.bash_completion

@@ -30,36 +30,71 @@ Checkpoint bridges the gap between informal backup practices and enterprise-grad
 
 ## Installation
 
-### One-Line Install
+### Install
 
 ```bash
-# Install with automatic dependency installation
-curl -fsSL https://raw.githubusercontent.com/Open-Technology-Foundation/checkpoint/main/install.sh | bash
-
-# Or with wget
-wget -qO- https://raw.githubusercontent.com/Open-Technology-Foundation/checkpoint/main/install.sh | bash
-
-# Install to custom location (no sudo required)
-curl -fsSL https://raw.githubusercontent.com/Open-Technology-Foundation/checkpoint/main/install.sh | INSTALL_DIR=~/.local/bin bash
+git clone https://github.com/Open-Technology-Foundation/checkpoint
+cd checkpoint
+sudo make install
 ```
 
-The installer also:
-- Creates a `chkpoint` symlink for convenience
-- Installs the man page (`man checkpoint`)
-- Installs bash completion for tab completion
+`make install` places:
 
-Install locations can be overridden with `--install-dir`, `--man-dir`, and
-`--completion-dir` (or the matching `INSTALL_DIR` / `MAN_DIR` / `COMPLETION_DIR`
-environment variables). Run `install.sh --help` for the full list; the
-argument-taking flags require a non-piped invocation.
+| File | Destination |
+|------|-------------|
+| `checkpoint` | `/usr/local/bin/checkpoint` (mode 755) |
+| `chkpoint` | symlink to `checkpoint` in the same directory |
+| `checkpoint.1` | `/usr/local/share/man/man1/` (then `mandb -q`) |
+| `checkpoint.bash_completion` | `/etc/bash_completion.d/checkpoint` (+ `chkpoint` symlink) |
 
-### Manual Install
+Installation is verified automatically at the end of the run.
+
+### Make Targets
+
+| Target | Action |
+|--------|--------|
+| `install` | Install all files (default `PREFIX=/usr/local`) |
+| `uninstall` | Remove everything `install` created |
+| `check` | Verify `checkpoint` and `chkpoint` resolve in `PATH` |
+| `deps` | Report missing required commands; run automatically before `install` |
+| `test` | Run the BATS test suite |
+| `lint` | Run `shellcheck` |
+| `help` | List targets and variables (default target) |
+
+A bare `make` prints help — it never modifies the system.
+
+### Install Locations
+
+Override any path with a standard variable:
+
+```bash
+# User-local install, no sudo
+make PREFIX=~/.local COMPDIR=~/.local/share/bash-completion/completions install
+
+# Staged install for packaging (skips PATH verification and mandb)
+make DESTDIR=/tmp/pkg install
+```
+
+| Variable | Default |
+|----------|---------|
+| `PREFIX` | `/usr/local` |
+| `BINDIR` | `$(PREFIX)/bin` |
+| `MANDIR` | `$(PREFIX)/share/man/man1` |
+| `COMPDIR` | `/etc/bash_completion.d` |
+| `DESTDIR` | *(empty)* |
+
+Source paths are anchored to the Makefile's own directory, so
+`sudo make -f /path/to/checkpoint/Makefile install` works from any working
+directory.
+
+### Manual Install (no git)
 
 ```bash
 # Download script and make executable
 curl -fsSL https://raw.githubusercontent.com/Open-Technology-Foundation/checkpoint/main/checkpoint -o checkpoint
 chmod +x checkpoint
 sudo cp checkpoint /usr/local/bin/
+sudo ln -sf checkpoint /usr/local/bin/chkpoint
 
 # Install man page
 curl -fsSL https://raw.githubusercontent.com/Open-Technology-Foundation/checkpoint/main/checkpoint.1 -o checkpoint.1
@@ -68,7 +103,13 @@ sudo mandb
 
 # Install bash completion
 curl -fsSL https://raw.githubusercontent.com/Open-Technology-Foundation/checkpoint/main/checkpoint.bash_completion -o checkpoint.bash_completion
-sudo cp checkpoint.bash_completion /usr/share/bash-completion/completions/checkpoint
+sudo cp checkpoint.bash_completion /etc/bash_completion.d/checkpoint
+```
+
+### Uninstall
+
+```bash
+sudo make uninstall
 ```
 
 ### Requirements
@@ -442,6 +483,28 @@ This project is licensed under the GPL-3.0 License - see the [LICENSE](LICENSE) 
 Current version: **1.9.1**
 
 ### Recent Features
+
+#### Packaging (post-1.9.1) - `install.sh` retired for a BCS1212 Makefile
+
+`install.sh` has been removed. Installation is now `sudo make install`, against a
+Makefile conforming to BCS1212 (`install`/`uninstall`/`check`/`test`/`help`,
+`PREFIX`/`BINDIR`/`MANDIR`/`COMPDIR`/`DESTDIR`, `install(1)` throughout, and
+`all: help` so a bare `make` cannot modify the system).
+
+Three behavioural differences from the retired installer:
+
+- **No remote one-liner.** `curl … install.sh | bash` is gone; clone the
+  repository, or follow [Manual Install](#manual-install-no-git) for a
+  git-free download.
+- **No package-manager invocation.** The installer ran `apt-get`/`dnf`/`pacman`/
+  `apk`/`brew` to pull in `rsync`, `findutils` and `coreutils`. The `deps`
+  target only *reports* what is missing and the command to fix it; it never
+  installs. It runs automatically before `install`.
+- **Completions move to `/etc/bash_completion.d`** (the BCS1212 default) from
+  `/usr/share/bash-completion/completions`. `make uninstall` clears both paths,
+  so an installation predating this change leaves nothing behind.
+
+The script itself is unchanged, so `checkpoint --version` still reports 1.9.1.
 
 #### v1.9.1 - Selective-pattern correctness and BCS hardening
 
