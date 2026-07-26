@@ -186,8 +186,15 @@ Override the default backup directory location. When set, all backups will be
 stored under this directory.
 .TP
 .B CHECKPOINT_AUTO_CONFIRM
-When set to any value, automatically confirm directory creation prompts.
-Useful for non-interactive environments and CI/CD pipelines.
+When set to any value, automatically answer the interactive confirmation
+prompts: backup-directory creation, and the overwrite confirmation for a
+restore into a non-empty target.
+.IP
+This is required, not merely convenient, for scripted restores. A restore into
+a non-empty target with no controlling terminal
+.B refuses
+to proceed unless this variable is set or \fB\-\-dry\-run\fR is in effect,
+rather than silently overwriting.
 .SH FILES
 .TP
 .I ~/.checkpoint/FULL/SOURCE/PATH/
@@ -338,14 +345,19 @@ The following patterns are automatically excluded from all backups:
 .IP \(bu 3
 \fI*~\fR, \fI~*\fR \- backup files
 .IP \(bu 3
-\fI.tmp.*\fR \- atomic operation temporary directories
-.IP \(bu 3
-\fI.checkpoint.lock/\fR \- lock directories
+the backup directory itself, when it lies inside the source tree
+.PP
+Checkpoint's own working directories, \fI.tmp.*\fR and
+\fI.checkpoint.lock/\fR, live inside the backup directory and are therefore
+covered by the last rule. They are not excluded by name: a \fI.tmp.*\fR
+directory present in the \fIsource\fR tree is backed up like any other file.
+Use \fB\-x\fR to exclude it explicitly.
 .SH SEE ALSO
 .BR rsync (1),
 .BR bats (1)
 .SH BUGS
-Report bugs at: https://github.com/okusi-id/checkpoint/issues
+Report bugs at:
+https://github.com/Open\-Technology\-Foundation/checkpoint/issues
 .SH AUTHOR
 Written by Okusi Associates.
 .\" fin

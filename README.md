@@ -1,6 +1,6 @@
 # Checkpoint
 
-A powerful cross-platform utility for creating, managing, and restoring timestamped snapshots of directories. Designed specifically for developers, system administrators, and DevOps engineers who need reliable recovery points during iterative development and system configuration changes.
+A Linux utility for creating, managing, and restoring timestamped snapshots of directories. Designed for developers, system administrators, and DevOps engineers who need reliable recovery points during iterative development and system configuration changes.
 
 ## Overview
 
@@ -358,11 +358,20 @@ checkpoint ~/myproject
 ## Default Exclusions
 
 These patterns are automatically excluded from all backups:
-- Backup directory itself (prevents recursion)
 - `.gudang/`, `temp/`, `.temp/`, `tmp/` directories
 - Temporary files: `*~` and `~*`
-- `.tmp.*` directories (atomic operation temporaries)
-- `.checkpoint.lock/` directories (concurrency locks)
+- The backup directory itself, when it sits **inside** the source tree
+  (prevents recursion). A backup directory outside the source needs no
+  exclusion.
+
+Checkpoint's own working directories — `.tmp.*` (atomic operation temporaries)
+and `.checkpoint.lock/` (concurrency locks) — live inside the backup directory,
+so the rule above covers them. They are *not* separately excluded: if such a
+directory exists in your **source** tree it will be snapshotted like any other
+file. Add `--exclude '.tmp.*'` if that matters to you.
+
+Add further patterns with `-x`/`--exclude` (repeatable); they are passed
+straight to rsync.
 
 ## Storage and Performance
 
@@ -405,25 +414,24 @@ This means:
 ### Testing
 
 ```bash
-# Lint code (must pass without errors)
+# Lint and test via the Makefile
+make lint                              # shellcheck
+make test                              # full suite with summary
+
+# Or directly
 shellcheck checkpoint
+bcscheck checkpoint                    # BCS compliance
+./run_all_tests.sh                     # all suites with summary
+bats tests/*.bats                      # all suites, raw TAP
 
-# BCS compliance check
-bcscheck checkpoint
-
-# Run all test suites with summary
-./run_all_tests.sh
-
-# Run all test suites
-bats tests/*.bats
-
-# Run individual test suites (74 tests total)
-bats tests/test_checkpoint.bats        # Core functionality (28 tests)
+# Run individual test suites (97 tests total across 8 files)
+bats tests/test_checkpoint.bats        # Core functionality (25 tests)
+bats tests/test_low_findings.bats      # Low-severity + BCS review regressions (16 tests)
+bats tests/test_medium_findings.bats   # Medium-severity review regressions (13 tests)
+bats tests/test_high_findings.bats     # High-severity review regressions (10 tests)
 bats tests/test_locking.bats           # Concurrency protection (10 tests)
 bats tests/test_nonroot.bats           # Non-root user operations (9 tests)
-bats tests/test_high_findings.bats     # High-severity review regressions (7 tests)
-bats tests/test_low_findings.bats      # Low-severity review regressions (8 tests)
-bats tests/test_medium_findings.bats   # Medium-severity review regressions (6 tests)
+bats tests/test_linkdest.bats          # --link-dest incremental backup path (8 tests)
 bats tests/test_atomic.bats            # Atomic operations (6 tests)
 
 # Run specific test by name
@@ -432,6 +440,9 @@ bats tests/test_checkpoint.bats -f "backup creation"
 # Verbose testing
 bats -v tests/test_checkpoint.bats
 ```
+
+One test in `test_nonroot.bats` skips depending on the UID the suite runs
+under, so a clean run reports 96 passed / 1 skipped.
 
 ### Contributing
 
@@ -445,8 +456,8 @@ bats -v tests/test_checkpoint.bats
    - Comprehensive function documentation headers
    - BATS tests for new functionality
    - End all scripts with `#fin` marker
-4. Run `shellcheck checkpoint` (must pass without errors)
-5. Run `bats tests/*.bats` (all tests must pass)
+4. Run `make lint` (must pass without errors)
+5. Run `make test` (all tests must pass)
 6. Submit pull request
 
 ## Troubleshooting
